@@ -1,0 +1,349 @@
+import { useEffect, useState } from "react";
+import { Fingerprint, KeyRound, Lock, Plus, Shield, Trash2, X } from "lucide-react";
+import {
+  BiometricCredentialSummary,
+  checkPlatformBiometricAvailability,
+  mapWebAuthnError,
+  registerBiometricDevice,
+} from "../utils/webauthn";
+
+interface SecurityModalProps {
+  open: boolean;
+  onClose: () => void;
+  authToken: string;
+  envManaged: boolean;
+  credentials: BiometricCredentialSummary[];
+  onCredentialsChange: (next: BiometricCredentialSummary[]) => void;
+  autoLockMinutes: number;
+  onAutoLockMinutesChange: (mins: number) => void;
+  onLockNow: () => void;
+}
+
+export function SecurityModal({
+  open,
+  onClose,
+  authToken,
+  envManaged,
+  credentials,
+  onCredentialsChange,
+  autoLockMinutes,
+  onAutoLockMinutesChange,
+  onLockNow,
+}: SecurityModalProps) {
+  const [biometricAvailable, setBiometricAvailable] = useState(false);
+  const [biometricReason, setBiometricReason] = useState<string | null>(null);
+  const [deviceLabel, setDeviceLabel] = useState("Poste TSSR (Biométrie)");
+  const [enrolling, setEnrolling] = useState(false);
+  const [bioMsg, setBioMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+
+  // Change PIN form
+  const [currentPin, setCurrentPin] = useState("");
+  const [newPin, setNewPin] = useState("");
+  const [confirmPin, setConfirmPin] = useState("");
+  const [changingPin, setChangingPin] = useState(false);
+  const [pinMsg, setPinMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    checkPlatformBiometricAvailability().then((res) => {
+      if (!active) return;
+      setBiometricAvailable(res.supported);
+      setBiometricReason(res.reason || null);
+    });
+    return () => {
+      active = false;
+    };
+  }, [open]);
+
+  if (!open) return null;
+
+  const handleEnrollBiometric = async () => {
+    setBioMsg(null);
+    setEnrolling(true);
+    try {
+      const updated = await registerBiometricDevice(authToken, deviceLabel);
+      onCredentialsChange(updated);
+      setBioMsg({
+        type: "ok",
+        text: "Appareil biométrique enregistré. Vous pourrez déverrouiller la console par biométrie.",
+      });
+    } catch (err) {
+      setBioMsg({ type: "err", text: mapWebAuthnError(err) });
+    } finally {
+      setEnrolling(false);
+    }
+  };
+
+  const handleDeleteCredential = async (id: string) => {
+    setBioMsg(null);
+    try {
+      const resp = await fetch(`/api/auth/webauthn/credentials/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || "Erreur de suppression.");
+      onCredentialsChange(data.credentials || []);
+    } catch (err) {
+      setBioMsg({
+        type: "err",
+        text: err instanceof Error ? err.message : "Impossible de supprimer cet appareil.",
+      });
+    }
+  };
+
+  const handleChangePin = async () => {
+    setPinMsg(null);
+    if (!/^\d{4,8}$/.test(newPin)) {
+      setPinMsg({ type: "err", text: "Le nouveau code PIN doit contenir entre 4 et 8 chiffres." });
+      return;
+    }
+    if (newPin !== confirmPin) {
+      setPinMsg({ type: "err", text: "La confirmation ne correspond pas au nouveau code PIN." });
+      return;
+    }
+
+    setChangingPin(true);
+    try {
+      const resp = await fetch("/api/auth/change-pin", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ currentPin, newPin }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || "Impossible de modifier le code PIN.");
+      setCurrentPin("");
+      setNewPin("");
+      setConfirmPin("");
+      setPinMsg({ type: "ok", text: "Code PIN mis à jour avec succès." });
+    } catch (err) {
+      setPinMsg({
+        type: "err",
+        text: err instanceof Error ? err.message : "Erreur lors de la modification.",
+      });
+    } finally {
+      setChangingPin(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-800 bg-[#0F172A] shadow-2xl">
+        {/* Header */}
+        <div className="px-6 py-4 border-b border-slate-800 bg-[#131C31] flex items-center justify-between sticky top-0 z-10">
+          <div className="flex items-center gap-2.5">
+            <Shield className="w-5 h-5 text-cyan-400" />
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-100">
+                Sécurité d'accès (PIN & Biométrie)
+              </h2>
+              <p className="text-xs text-slate-400">
+                Protection de la session opérateur et des appels API
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Fermer"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-6 space-y-6">
+          {/* Biometrics Section */}
+          <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+                <Fingerprint className="w-4 h-4 text-emerald-400" />
+                <span>Déverrouillage biométrique (WebAuthn)</span>
+              </div>
+              <span className="text-xs font-mono tabular-nums text-slate-400">
+                {credentials.length} appareil(s)
+              </span>
+            </div>
+
+            {biometricAvailable ? (
+              <div className="flex flex-wrap items-center gap-2.5 p-3.5 rounded-xl bg-[#080D1A] border border-slate-800">
+                <input
+                  type="text"
+                  value={deviceLabel}
+                  onChange={(e) => setDeviceLabel(e.target.value)}
+                  placeholder="Nom de cet appareil"
+                  className="flex-1 min-w-[180px] px-3 py-2 rounded-lg bg-[#0F172A] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
+                />
+                <button
+                  type="button"
+                  disabled={enrolling}
+                  onClick={handleEnrollBiometric}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{enrolling ? "Enrôlement…" : "Activer la biométrie sur cet appareil"}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-slate-800 bg-[#080D1A] p-3.5 text-xs text-slate-400">
+                {biometricReason ||
+                  "La biométrie plateforme n'est pas disponible dans ce contexte. Le code PIN reste actif."}
+              </div>
+            )}
+
+            {bioMsg && (
+              <div
+                className={`rounded-lg px-3.5 py-2.5 text-xs border ${
+                  bioMsg.type === "ok"
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                }`}
+              >
+                {bioMsg.text}
+              </div>
+            )}
+
+            {credentials.length > 0 && (
+              <div className="rounded-xl border border-slate-800 bg-[#080D1A] divide-y divide-slate-800">
+                {credentials.map((cred) => (
+                  <div
+                    key={cred.id}
+                    className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
+                  >
+                    <div>
+                      <div className="font-medium text-slate-200">{cred.label}</div>
+                      <div className="text-[11px] text-slate-500 font-mono">
+                        Ajouté le {new Date(cred.createdAt).toLocaleDateString("fr-FR")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteCredential(cred.id)}
+                      aria-label={`Révoquer ${cred.label}`}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Auto-Lock Timer */}
+          <section className="pt-5 border-t border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">
+                  Verrouillage automatique d'inactivité
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Verrouille automatiquement l'application après une période sans interaction.
+                </p>
+              </div>
+              <select
+                value={autoLockMinutes}
+                onChange={(e) => onAutoLockMinutesChange(Number(e.target.value))}
+                className="px-3 py-2 rounded-lg bg-[#080D1A] border border-slate-700 text-xs text-slate-100"
+              >
+                <option value={5}>5 minutes</option>
+                <option value={15}>15 minutes</option>
+                <option value={30}>30 minutes</option>
+                <option value={0}>Désactivé</option>
+              </select>
+            </div>
+          </section>
+
+          {/* Change PIN */}
+          <section className="pt-5 border-t border-slate-800 space-y-3">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+              <KeyRound className="w-4 h-4 text-cyan-400" />
+              <span>Modifier le code PIN</span>
+            </div>
+
+            {envManaged ? (
+              <div className="rounded-xl border border-slate-800 bg-[#080D1A] p-3.5 text-xs text-slate-400">
+                Le code PIN est actuellement géré par la variable serveur <span className="font-mono text-slate-300">APP_ACCESS_PIN</span>. Modifiez-la dans le panneau Secrets pour changer le code.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    placeholder="PIN actuel"
+                    value={currentPin}
+                    onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, ""))}
+                    className="px-3 py-2 rounded-lg bg-[#080D1A] border border-slate-700 text-xs font-mono text-slate-100"
+                  />
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    placeholder="Nouveau PIN (4-8 chiffres)"
+                    value={newPin}
+                    onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ""))}
+                    className="px-3 py-2 rounded-lg bg-[#080D1A] border border-slate-700 text-xs font-mono text-slate-100"
+                  />
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    placeholder="Confirmer nouveau PIN"
+                    value={confirmPin}
+                    onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, ""))}
+                    className="px-3 py-2 rounded-lg bg-[#080D1A] border border-slate-700 text-xs font-mono text-slate-100"
+                  />
+                </div>
+
+                {pinMsg && (
+                  <div
+                    className={`rounded-lg px-3.5 py-2 text-xs border ${
+                      pinMsg.type === "ok"
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                        : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                    }`}
+                  >
+                    {pinMsg.text}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={changingPin || !currentPin || newPin.length < 4}
+                  onClick={handleChangePin}
+                  className="px-4 py-2 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 transition-colors cursor-pointer"
+                >
+                  {changingPin ? "Enregistrement…" : "Mettre à jour le code PIN"}
+                </button>
+              </div>
+            )}
+          </section>
+
+          {/* Immediate Lock Action */}
+          <div className="pt-4 border-t border-slate-800 flex items-center justify-between">
+            <span className="text-xs text-slate-400">
+              Besoin de quitter le poste immédiatement ?
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onLockNow();
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35 cursor-pointer"
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>Verrouiller maintenant</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

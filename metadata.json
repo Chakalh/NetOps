@@ -1,0 +1,6 @@
+{
+  "name": "NetOps TSSR Studio",
+  "description": "Boîte à outils terrain pour Techniciens Supérieurs Systèmes et Réseaux : calculateur VLSM, générateur multi-constructeurs, topologie interactive, diagnostic TCP et auditeur de configuration par IA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
