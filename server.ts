@@ -1044,7 +1044,25 @@ ${configText}
       server: {
         middlewareMode: true,
         hmr: false,
+        ws: false,
       },
+      plugins: [
+        {
+          name: "disable-hmr-client-websocket",
+          enforce: "post",
+          transform(code, id) {
+            if (id.replace(/\\/g, "/").endsWith("vite/dist/client/client.mjs")) {
+              return {
+                code: code.replace(
+                  "transport.connect(createHMRHandler(handleMessage));",
+                  "transport.send = async () => {}; transport.connect = async () => {}; /* HMR WebSocket disabled */"
+                ),
+                map: null,
+              };
+            }
+          },
+        },
+      ],
       appType: "spa",
     });
     app.use(vite.middlewares);
