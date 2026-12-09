@@ -1,11 +1,23 @@
 import { useEffect, useState } from "react";
-import { Fingerprint, KeyRound, Lock, Plus, Shield, Trash2, X } from "lucide-react";
+import {
+  Fingerprint,
+  KeyRound,
+  Lock,
+  Plus,
+  Shield,
+  Smartphone,
+  Trash2,
+  Usb,
+  X,
+} from "lucide-react";
 import {
   BiometricCredentialSummary,
   checkPlatformBiometricAvailability,
   mapWebAuthnError,
   registerBiometricDevice,
+  WebAuthnAttachmentMode,
 } from "../utils/webauthn";
+import type { PreferredAuthMethod } from "./LockScreen";
 
 interface SecurityModalProps {
   open: boolean;
@@ -14,6 +26,8 @@ interface SecurityModalProps {
   envManaged: boolean;
   credentials: BiometricCredentialSummary[];
   onCredentialsChange: (next: BiometricCredentialSummary[]) => void;
+  preferredAuthMethod: PreferredAuthMethod;
+  onPreferredAuthMethodChange: (method: PreferredAuthMethod) => void;
   autoLockMinutes: number;
   onAutoLockMinutesChange: (mins: number) => void;
   onLockNow: () => void;
@@ -26,12 +40,16 @@ export function SecurityModal({
   envManaged,
   credentials,
   onCredentialsChange,
+  preferredAuthMethod,
+  onPreferredAuthMethodChange,
   autoLockMinutes,
   onAutoLockMinutesChange,
   onLockNow,
 }: SecurityModalProps) {
-  const [biometricAvailable, setBiometricAvailable] = useState(false);
+  const [platformBioSupported, setPlatformBioSupported] = useState(false);
+  const [webauthnSupported, setWebauthnSupported] = useState(false);
   const [biometricReason, setBiometricReason] = useState<string | null>(null);
+  const [enrollAttachment, setEnrollAttachment] = useState<WebAuthnAttachmentMode>("platform");
   const [deviceLabel, setDeviceLabel] = useState("Poste TSSR (Biométrie)");
   const [enrolling, setEnrolling] = useState(false);
   const [bioMsg, setBioMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
@@ -48,8 +66,12 @@ export function SecurityModal({
     let active = true;
     checkPlatformBiometricAvailability().then((res) => {
       if (!active) return;
-      setBiometricAvailable(res.supported);
+      setPlatformBioSupported(res.platformSupported);
+      setWebauthnSupported(res.webauthnSupported);
       setBiometricReason(res.reason || null);
+      if (!res.platformSupported && res.webauthnSupported) {
+        setEnrollAttachment("any");
+      }
     });
     return () => {
       active = false;
@@ -62,11 +84,14 @@ export function SecurityModal({
     setBioMsg(null);
     setEnrolling(true);
     try {
-      const updated = await registerBiometricDevice(authToken, deviceLabel);
+      const updated = await registerBiometricDevice(authToken, deviceLabel, enrollAttachment);
       onCredentialsChange(updated);
       setBioMsg({
         type: "ok",
-        text: "Appareil biométrique enregistré. Vous pourrez déverrouiller la console par biométrie.",
+        text:
+          enrollAttachment === "platform"
+            ? "Biométrie appareil enregistrée. Vous pouvez désormais déverrouiller la console par biométrie."
+            : "Passkey / clé de sécurité enregistrée avec succès.",
       });
     } catch (err) {
       setBioMsg({ type: "err", text: mapWebAuthnError(err) });
@@ -84,7 +109,11 @@ export function SecurityModal({
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || "Erreur de suppression.");
-      onCredentialsChange(data.credentials || []);
+      const nextCreds = (data.credentials || []) as BiometricCredentialSummary[];
+      onCredentialsChange(nextCreds);
+      if (nextCreds.length === 0 && preferredAuthMethod === "biometric") {
+        onPreferredAuthMethodChange("pin");
+      }
     } catch (err) {
       setBioMsg({
         type: "err",
@@ -142,7 +171,7 @@ export function SecurityModal({
                 Sécurité d'accès (PIN & Biométrie)
               </h2>
               <p className="text-xs text-slate-400">
-                Protection de la session opérateur et des appels API
+                Choix de la méthode d'authentification et protection de session
               </p>
             </div>
           </div>
@@ -157,41 +186,143 @@ export function SecurityModal({
         </div>
 
         <div className="p-6 space-y-6">
-          {/* Biometrics Section */}
+          {/* Preferred Auth Method Selector */}
           <section className="space-y-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">
+                Méthode d'authentification par défaut au déverrouillage
+              </h3>
+              <p className="text-xs text-slate-400">
+                Choisissez l'écran présenté en premier lors du déverrouillage (le code PIN reste toujours disponible en secours).
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => onPreferredAuthMethodChange("pin")}
+                className={`flex items-center gap-3 p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                  preferredAuthMethod === "pin"
+                    ? "bg-cyan-500/15 border-cyan-500/40 text-slate-100"
+                    : "bg-[#080D1A] border-slate-800 text-slate-300 hover:border-slate-700"
+                }`}
+              >
+                <KeyRound className="w-4 h-4 text-cyan-400 shrink-0" />
+                <div>
+                  <div className="text-xs font-semibold">Code PIN (4–8 chiffres)</div>
+                  <div className="text-[11px] text-slate-400">Saisie pavé numérique</div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onPreferredAuthMethodChange("biometric")}
+                className={`flex items-center gap-3 p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                  preferredAuthMethod === "biometric"
+                    ? "bg-emerald-500/15 border-emerald-500/40 text-slate-100"
+                    : "bg-[#080D1A] border-slate-800 text-slate-300 hover:border-slate-700"
+                }`}
+              >
+                <Fingerprint className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div>
+                  <div className="text-xs font-semibold">Biométrie / Passkey en priorité</div>
+                  <div className="text-[11px] text-slate-400">
+                    {credentials.length > 0
+                      ? "Touch ID, Face ID, Windows Hello ou Passkey"
+                      : "Enrôlez un appareil ci-dessous pour l'utiliser"}
+                  </div>
+                </div>
+              </button>
+            </div>
+          </section>
+
+          {/* Biometrics Enrollment Section */}
+          <section className="pt-5 border-t border-slate-800 space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
                 <Fingerprint className="w-4 h-4 text-emerald-400" />
-                <span>Déverrouillage biométrique (WebAuthn)</span>
+                <span>Appareils biométriques & Passkeys (WebAuthn)</span>
               </div>
               <span className="text-xs font-mono tabular-nums text-slate-400">
                 {credentials.length} appareil(s)
               </span>
             </div>
 
-            {biometricAvailable ? (
-              <div className="flex flex-wrap items-center gap-2.5 p-3.5 rounded-xl bg-[#080D1A] border border-slate-800">
-                <input
-                  type="text"
-                  value={deviceLabel}
-                  onChange={(e) => setDeviceLabel(e.target.value)}
-                  placeholder="Nom de cet appareil"
-                  className="flex-1 min-w-[180px] px-3 py-2 rounded-lg bg-[#0F172A] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
-                />
-                <button
-                  type="button"
-                  disabled={enrolling}
-                  onClick={handleEnrollBiometric}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>{enrolling ? "Enrôlement…" : "Activer la biométrie sur cet appareil"}</span>
-                </button>
+            {webauthnSupported ? (
+              <div className="space-y-3 p-3.5 rounded-xl bg-[#080D1A] border border-slate-800">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEnrollAttachment("platform")}
+                    className={`flex items-start gap-2.5 p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                      enrollAttachment === "platform"
+                        ? "bg-emerald-500/15 border-emerald-500/40 text-slate-100"
+                        : "bg-[#0F172A] border-slate-800 text-slate-300"
+                    }`}
+                  >
+                    <Smartphone className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                    <div className="text-xs">
+                      <div className="font-semibold">Biométrie appareil</div>
+                      <div className="text-[11px] text-slate-400">
+                        Touch ID / Face ID / Windows Hello / Android
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setEnrollAttachment("any")}
+                    className={`flex items-start gap-2.5 p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                      enrollAttachment === "any"
+                        ? "bg-emerald-500/15 border-emerald-500/40 text-slate-100"
+                        : "bg-[#0F172A] border-slate-800 text-slate-300"
+                    }`}
+                  >
+                    <Usb className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+                    <div className="text-xs">
+                      <div className="font-semibold">Passkey / Clé matérielle</div>
+                      <div className="text-[11px] text-slate-400">
+                        Clé USB/NFC FIDO2 ou Passkey QR multi-appareils
+                      </div>
+                    </div>
+                  </button>
+                </div>
+
+                {enrollAttachment === "platform" && !platformBioSupported && biometricReason && (
+                  <div className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+                    {biometricReason}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <input
+                    type="text"
+                    value={deviceLabel}
+                    onChange={(e) => setDeviceLabel(e.target.value)}
+                    placeholder="Nom de cet appareil"
+                    className="flex-1 min-w-[180px] px-3 py-2 rounded-lg bg-[#0F172A] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={enrolling}
+                    onClick={handleEnrollBiometric}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>
+                      {enrolling
+                        ? "Enrôlement…"
+                        : enrollAttachment === "platform"
+                          ? "Enrôler biométrie appareil"
+                          : "Enrôler Passkey / Clé"}
+                    </span>
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="rounded-xl border border-slate-800 bg-[#080D1A] p-3.5 text-xs text-slate-400">
                 {biometricReason ||
-                  "La biométrie plateforme n'est pas disponible dans ce contexte. Le code PIN reste actif."}
+                  "WebAuthn n'est pas disponible dans ce contexte. Le code PIN reste actif."}
               </div>
             )}
 
@@ -217,7 +348,8 @@ export function SecurityModal({
                     <div>
                       <div className="font-medium text-slate-200">{cred.label}</div>
                       <div className="text-[11px] text-slate-500 font-mono">
-                        Ajouté le {new Date(cred.createdAt).toLocaleDateString("fr-FR")}
+                        {cred.attachment === "any" ? "Passkey / Clé matérielle" : "Biométrie appareil"} · Ajouté le{" "}
+                        {new Date(cred.createdAt).toLocaleDateString("fr-FR")}
                       </div>
                     </div>
                     <button
@@ -267,7 +399,8 @@ export function SecurityModal({
 
             {envManaged ? (
               <div className="rounded-xl border border-slate-800 bg-[#080D1A] p-3.5 text-xs text-slate-400">
-                Le code PIN est actuellement géré par la variable serveur <span className="font-mono text-slate-300">APP_ACCESS_PIN</span>. Modifiez-la dans le panneau Secrets pour changer le code.
+                Le code PIN est actuellement géré par la variable serveur{" "}
+                <span className="font-mono text-slate-300">APP_ACCESS_PIN</span>. Modifiez-la dans le panneau Secrets pour changer le code.
               </div>
             ) : (
               <div className="space-y-3">

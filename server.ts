@@ -56,6 +56,7 @@ interface TcpProbeResult {
 interface StoredWebAuthnCredential {
   id: string;
   label: string;
+  attachment?: "platform" | "any";
   publicKeySpki: string; // base64 SPKI DER
   alg: number;
   signCount: number;
@@ -350,6 +351,7 @@ async function startServer() {
         ? store.credentials.map((c) => ({
             id: c.id,
             label: c.label,
+            attachment: c.attachment || "platform",
             createdAt: c.createdAt,
           }))
         : [],
@@ -470,6 +472,7 @@ async function startServer() {
     const hostname = resolveRequestHostname(req);
     const challenge = crypto.randomBytes(32).toString("base64url");
     const challengeId = crypto.randomUUID();
+    const attachment = req.body?.attachment === "any" ? "any" : "platform";
 
     pendingChallenges.set(challengeId, {
       challenge,
@@ -477,6 +480,18 @@ async function startServer() {
       expectedHost: hostname,
       expiresAt: Date.now() + CHALLENGE_TTL_MS,
     });
+
+    const authenticatorSelection =
+      attachment === "platform"
+        ? {
+            authenticatorAttachment: "platform",
+            userVerification: "required",
+            residentKey: "preferred",
+          }
+        : {
+            userVerification: "preferred",
+            residentKey: "preferred",
+          };
 
     res.json({
       challengeId,
@@ -501,18 +516,14 @@ async function startServer() {
           id: c.id,
           type: "public-key",
         })),
-        authenticatorSelection: {
-          authenticatorAttachment: "platform",
-          userVerification: "required",
-          residentKey: "preferred",
-        },
+        authenticatorSelection,
       },
     });
   });
 
   app.post("/api/auth/webauthn/register-verify", requireAuth, (req, res) => {
     cleanupExpiredChallenges();
-    const { challengeId, credentialId, clientDataJSON, publicKeySpki, alg, label } =
+    const { challengeId, credentialId, clientDataJSON, publicKeySpki, alg, label, attachment } =
       req.body || {};
 
     if (
@@ -562,11 +573,13 @@ async function startServer() {
         typeof label === "string" && label.trim().length > 0
           ? label.trim().slice(0, 64)
           : "Authentificateur biométrique";
+      const safeAttachment = attachment === "any" ? "any" : "platform";
 
       const filtered = store.credentials.filter((c) => c.id !== credentialId);
       filtered.push({
         id: credentialId,
         label: safeLabel,
+        attachment: safeAttachment,
         publicKeySpki,
         alg: typeof alg === "number" ? alg : -7,
         signCount: 0,
@@ -579,6 +592,7 @@ async function startServer() {
         credentials: filtered.map((c) => ({
           id: c.id,
           label: c.label,
+          attachment: c.attachment || "platform",
           createdAt: c.createdAt,
         })),
       });
@@ -606,13 +620,14 @@ async function startServer() {
       expiresAt: Date.now() + CHALLENGE_TTL_MS,
     });
 
+    const hasAnyCrossPlatform = store.credentials.some((c) => c.attachment === "any");
     res.json({
       challengeId,
       options: {
         challenge,
         timeout: 60000,
         rpId: hostname,
-        userVerification: "required",
+        userVerification: hasAnyCrossPlatform ? "preferred" : "required",
         allowCredentials: store.credentials.map((c) => ({
           id: c.id,
           type: "public-key",
@@ -700,7 +715,8 @@ async function startServer() {
       const flags = authDataBuf[32];
       const userPresent = (flags & 0x01) !== 0;
       const userVerified = (flags & 0x04) !== 0;
-      if (!userPresent || !userVerified) {
+      const requireUv = cred.attachment !== "any";
+      if (!userPresent || (requireUv && !userVerified)) {
         recordAuthFailure(clientKey);
         res.status(401).json({ error: "Vérification biométrique utilisateur requise." });
         return;
@@ -762,6 +778,7 @@ async function startServer() {
       credentials: nextCreds.map((c) => ({
         id: c.id,
         label: c.label,
+        attachment: c.attachment || "platform",
         createdAt: c.createdAt,
       })),
     });
@@ -937,7 +954,10 @@ ${configText}
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);

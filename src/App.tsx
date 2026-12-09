@@ -38,13 +38,14 @@ import { Module2Generator } from "./components/Module2Generator";
 import { Module3Topology } from "./components/Module3Topology";
 import { Module4Diagnostics } from "./components/Module4Diagnostics";
 import { Module5Auditor } from "./components/Module5Auditor";
-import { LockScreen } from "./components/LockScreen";
+import { LockScreen, PreferredAuthMethod } from "./components/LockScreen";
 import { SecurityModal } from "./components/SecurityModal";
 import { OfflineIndicator, PWAInstallButton } from "./components/PWAInstallButton";
 import { BiometricCredentialSummary } from "./utils/webauthn";
 
 const STORAGE_KEY = "netops_tssr_studio_v1";
 const AUTOLOCK_PREF_KEY = "netops_autolock_minutes";
+const AUTH_METHOD_PREF_KEY = "netops_auth_method_pref";
 
 interface PersistedState {
   baseCidr: string;
@@ -169,6 +170,15 @@ export default function App() {
     }
     return 15;
   });
+  const [preferredAuthMethod, setPreferredAuthMethod] = useState<PreferredAuthMethod>(() => {
+    try {
+      const saved = localStorage.getItem(AUTH_METHOD_PREF_KEY);
+      if (saved === "biometric" || saved === "pin") return saved;
+    } catch {
+      // ignore
+    }
+    return "pin";
+  });
 
   const [activeModule, setActiveModule] = useState<ModuleId>(() => {
     try {
@@ -238,6 +248,15 @@ export default function App() {
     setAutoLockMinutes(mins);
     try {
       localStorage.setItem(AUTOLOCK_PREF_KEY, String(mins));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handlePreferredAuthMethodChange = (method: PreferredAuthMethod) => {
+    setPreferredAuthMethod(method);
+    try {
+      localStorage.setItem(AUTH_METHOD_PREF_KEY, method);
     } catch {
       // ignore
     }
@@ -406,6 +425,8 @@ export default function App() {
           requiresSetup={requiresSetup}
           hasBiometrics={hasBiometrics}
           envManaged={envManagedPin}
+          preferredAuthMethod={preferredAuthMethod}
+          onPreferredAuthMethodChange={handlePreferredAuthMethodChange}
           onUnlocked={(token) => {
             setAuthToken(token);
             setRequiresSetup(false);
@@ -646,6 +667,8 @@ export default function App() {
           setBiometricCreds(next);
           setHasBiometrics(next.length > 0);
         }}
+        preferredAuthMethod={preferredAuthMethod}
+        onPreferredAuthMethodChange={handlePreferredAuthMethodChange}
         autoLockMinutes={autoLockMinutes}
         onAutoLockMinutesChange={handleAutoLockChange}
         onLockNow={lockSession}

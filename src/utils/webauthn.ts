@@ -1,8 +1,11 @@
 export interface BiometricCredentialSummary {
   id: string;
   label: string;
+  attachment?: WebAuthnAttachmentMode;
   createdAt: string;
 }
+
+export type WebAuthnAttachmentMode = "platform" | "any";
 
 export function base64UrlToUint8Array(base64url: string): Uint8Array {
   const padding = "=".repeat((4 - (base64url.length % 4)) % 4);
@@ -34,35 +37,38 @@ export function arrayBufferToBase64(buf: ArrayBuffer): string {
 }
 
 export async function checkPlatformBiometricAvailability(): Promise<{
-  supported: boolean;
+  platformSupported: boolean;
+  webauthnSupported: boolean;
   reason?: string;
 }> {
   if (typeof window === "undefined" || !window.PublicKeyCredential) {
     return {
-      supported: false,
+      platformSupported: false,
+      webauthnSupported: false,
       reason: "WebAuthn n'est pas supporté par ce navigateur.",
     };
   }
   if (!window.isSecureContext) {
     return {
-      supported: false,
-      reason: "La biométrie requiert un contexte sécurisé HTTPS.",
+      platformSupported: false,
+      webauthnSupported: false,
+      reason: "La biométrie requiert une connexion sécurisée HTTPS.",
     };
   }
   try {
     const available = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
-    if (!available) {
-      return {
-        supported: false,
-        reason:
-          "Aucun capteur biométrique plateforme (Touch ID, Face ID, Windows Hello) détecté ou autorisé dans ce contexte.",
-      };
-    }
-    return { supported: true };
+    return {
+      platformSupported: available,
+      webauthnSupported: true,
+      reason: available
+        ? undefined
+        : "Capteur plateforme (Touch ID / Face ID / Windows Hello) non détecté ici. Vous pouvez utiliser un Passkey / clé externe ou ouvrir l'app déployée hors iframe.",
+    };
   } catch {
     return {
-      supported: false,
-      reason: "Accès biométrique restreint par la politique du navigateur ou de l'iframe.",
+      platformSupported: false,
+      webauthnSupported: true,
+      reason: "Capteur plateforme restreint dans cette vue ; essayez en mode Passkey ou après installation.",
     };
   }
 }
@@ -84,7 +90,8 @@ export function mapWebAuthnError(err: unknown): string {
 
 export async function registerBiometricDevice(
   authToken: string,
-  label: string
+  label: string,
+  attachment: WebAuthnAttachmentMode = "platform"
 ): Promise<BiometricCredentialSummary[]> {
   const optResp = await fetch("/api/auth/webauthn/register-options", {
     method: "POST",
@@ -92,6 +99,7 @@ export async function registerBiometricDevice(
       "Content-Type": "application/json",
       Authorization: `Bearer ${authToken}`,
     },
+    body: JSON.stringify({ attachment }),
   });
   const optData = await optResp.json();
   if (!optResp.ok) {
@@ -153,6 +161,7 @@ export async function registerBiometricDevice(
       publicKeySpki: arrayBufferToBase64(spkiBuffer),
       alg,
       label,
+      attachment,
     }),
   });
 
@@ -182,7 +191,7 @@ export async function authenticateWithBiometrics(): Promise<{
     challenge: base64UrlToUint8Array(serverOpts.challenge) as BufferSource,
     timeout: serverOpts.timeout,
     rpId: serverOpts.rpId,
-    userVerification: "required",
+    userVerification: serverOpts.userVerification || "preferred",
     allowCredentials: (serverOpts.allowCredentials || []).map(
       (c: { id: string; type: PublicKeyCredentialType }) => ({
         id: base64UrlToUint8Array(c.id) as BufferSource,
