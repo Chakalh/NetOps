@@ -18,21 +18,28 @@ import {
   registerBiometricDevice,
   WebAuthnAttachmentMode,
 } from "../utils/webauthn";
-import { getInstallationId } from "../utils/deviceId";
+import {
+  AuthBackendMode,
+  AuthPinError,
+  setupInstallationPin,
+  verifyInstallationPin,
+} from "../utils/authClient";
 import { PWAInstallButton } from "./PWAInstallButton";
 
 export type PreferredAuthMethod = "pin" | "biometric";
 
 interface LockScreenProps {
+  authMode: AuthBackendMode;
   requiresSetup: boolean;
   hasBiometrics: boolean;
   envManaged: boolean;
   preferredAuthMethod: PreferredAuthMethod;
   onPreferredAuthMethodChange: (method: PreferredAuthMethod) => void;
-  onUnlocked: (token: string, expiresAt: number) => void;
+  onUnlocked: (token: string, expiresAt: number, resolvedMode?: AuthBackendMode) => void;
 }
 
 export function LockScreen({
+  authMode,
   requiresSetup,
   hasBiometrics,
   envManaged,
@@ -46,6 +53,7 @@ export function LockScreen({
   const [pendingSession, setPendingSession] = useState<{
     token: string;
     expiresAt: number;
+    mode: AuthBackendMode;
   } | null>(null);
 
   const [authMethod, setAuthMethod] = useState<PreferredAuthMethod>(() => {
@@ -157,24 +165,17 @@ export function LockScreen({
 
       setSubmitting(true);
       try {
-        const resp = await fetch("/api/auth/setup-pin", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Device-Id": getInstallationId(),
-          },
-          body: JSON.stringify({ pin }),
-        });
-        const data = await resp.json();
-        if (!resp.ok) {
-          throw new Error(data.error || "Erreur lors de l'enregistrement du PIN.");
-        }
+        const result = await setupInstallationPin(pin, authMode);
         if (webauthnSupported) {
-          setPendingSession({ token: data.token, expiresAt: data.expiresAt });
+          setPendingSession({
+            token: result.token,
+            expiresAt: result.expiresAt,
+            mode: result.mode,
+          });
           setSetupStep("biometric-offer");
         } else {
           onPreferredAuthMethodChange("pin");
-          onUnlocked(data.token, data.expiresAt);
+          onUnlocked(result.token, result.expiresAt, result.mode);
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : "Erreur de configuration du PIN.");
@@ -195,24 +196,13 @@ export function LockScreen({
 
     setSubmitting(true);
     try {
-      const resp = await fetch("/api/auth/verify-pin", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Device-Id": getInstallationId(),
-        },
-        body: JSON.stringify({ pin }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        if (resp.status === 429 && typeof data.retryAfterSec === "number") {
-          setCooldownSec(data.retryAfterSec);
-        }
-        setPin("");
-        throw new Error(data.error || "Code PIN incorrect.");
-      }
-      onUnlocked(data.token, data.expiresAt);
+      const result = await verifyInstallationPin(pin, authMode);
+      onUnlocked(result.token, result.expiresAt, result.mode);
     } catch (err) {
+      if (err instanceof AuthPinError && typeof err.retryAfterSec === "number") {
+        setCooldownSec(err.retryAfterSec);
+      }
+      setPin("");
       setError(err instanceof Error ? err.message : "Échec de vérification.");
     } finally {
       setSubmitting(false);
@@ -224,9 +214,14 @@ export function LockScreen({
     setError(null);
     setEnrollingBio(true);
     try {
-      await registerBiometricDevice(pendingSession.token, enrollLabel, enrollMode);
+      await registerBiometricDevice(
+        pendingSession.token,
+        enrollLabel,
+        enrollMode,
+        pendingSession.mode
+      );
       onPreferredAuthMethodChange("biometric");
-      onUnlocked(pendingSession.token, pendingSession.expiresAt);
+      onUnlocked(pendingSession.token, pendingSession.expiresAt, pendingSession.mode);
     } catch (err) {
       setError(mapWebAuthnError(err));
     } finally {
@@ -237,7 +232,7 @@ export function LockScreen({
   const handleSkipBiometricSetup = () => {
     if (!pendingSession) return;
     onPreferredAuthMethodChange("pin");
-    onUnlocked(pendingSession.token, pendingSession.expiresAt);
+    onUnlocked(pendingSession.token, pendingSession.expiresAt, pendingSession.mode);
   };
 
   const handleBiometricUnlock = async () => {
@@ -245,8 +240,8 @@ export function LockScreen({
     setError(null);
     setSubmitting(true);
     try {
-      const result = await authenticateWithBiometrics();
-      onUnlocked(result.token, result.expiresAt);
+      const result = await authenticateWithBiometrics(authMode);
+      onUnlocked(result.token, result.expiresAt, authMode);
     } catch (err) {
       setError(mapWebAuthnError(err));
     } finally {

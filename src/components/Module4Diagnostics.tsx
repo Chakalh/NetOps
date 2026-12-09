@@ -26,6 +26,7 @@ import {
   generateBashTcpScript,
   generatePowerShellTcpScript,
 } from "../utils/diagnostics";
+import { isLocalSessionToken } from "../utils/authClient";
 import { SAMPLE_TCP_TARGETS } from "../data/presets";
 import { CodeOutputCard, triggerFileDownload } from "./CodeOutputCard";
 
@@ -186,7 +187,7 @@ export function Module4Diagnostics({
     try {
       let rows: TcpTestResultRow[] = [];
 
-      if (probeMode === "server") {
+      if (probeMode === "server" && !isLocalSessionToken(authToken)) {
         const resp = await fetch("/api/tcp-check", {
           method: "POST",
           headers: {
@@ -198,6 +199,10 @@ export function Module4Diagnostics({
         if (resp.status === 401) {
           onAuthExpired();
           return;
+        }
+        const ct = resp.headers.get("content-type") || "";
+        if (!ct.toLowerCase().includes("application/json")) {
+          throw new Error("Sonde serveur indisponible hors-ligne : basculez sur « Simulation terrain » ou utilisez le script PowerShell/Bash.");
         }
         const data = await resp.json();
         if (!resp.ok) {

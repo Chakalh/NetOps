@@ -13,17 +13,19 @@ import {
 import {
   BiometricCredentialSummary,
   checkPlatformBiometricAvailability,
+  deleteBiometricCredential,
   mapWebAuthnError,
   registerBiometricDevice,
   WebAuthnAttachmentMode,
 } from "../utils/webauthn";
-import { getInstallationId } from "../utils/deviceId";
+import { AuthBackendMode, changeInstallationPin } from "../utils/authClient";
 import type { PreferredAuthMethod } from "./LockScreen";
 
 interface SecurityModalProps {
   open: boolean;
   onClose: () => void;
   authToken: string;
+  authMode: AuthBackendMode;
   envManaged: boolean;
   credentials: BiometricCredentialSummary[];
   onCredentialsChange: (next: BiometricCredentialSummary[]) => void;
@@ -38,6 +40,7 @@ export function SecurityModal({
   open,
   onClose,
   authToken,
+  authMode,
   envManaged,
   credentials,
   onCredentialsChange,
@@ -85,7 +88,12 @@ export function SecurityModal({
     setBioMsg(null);
     setEnrolling(true);
     try {
-      const updated = await registerBiometricDevice(authToken, deviceLabel, enrollAttachment);
+      const updated = await registerBiometricDevice(
+        authToken,
+        deviceLabel,
+        enrollAttachment,
+        authMode
+      );
       onCredentialsChange(updated);
       setBioMsg({
         type: "ok",
@@ -104,16 +112,7 @@ export function SecurityModal({
   const handleDeleteCredential = async (id: string) => {
     setBioMsg(null);
     try {
-      const resp = await fetch(`/api/auth/webauthn/credentials/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-        headers: {
-          Authorization: `Bearer ${authToken}`,
-          "X-Device-Id": getInstallationId(),
-        },
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Erreur de suppression.");
-      const nextCreds = (data.credentials || []) as BiometricCredentialSummary[];
+      const nextCreds = await deleteBiometricCredential(id, authToken, authMode);
       onCredentialsChange(nextCreds);
       if (nextCreds.length === 0 && preferredAuthMethod === "biometric") {
         onPreferredAuthMethodChange("pin");
@@ -139,17 +138,7 @@ export function SecurityModal({
 
     setChangingPin(true);
     try {
-      const resp = await fetch("/api/auth/change-pin", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${authToken}`,
-          "X-Device-Id": getInstallationId(),
-        },
-        body: JSON.stringify({ currentPin, newPin }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Impossible de modifier le code PIN.");
+      await changeInstallationPin(currentPin, newPin, authToken, authMode);
       setCurrentPin("");
       setNewPin("");
       setConfirmPin("");

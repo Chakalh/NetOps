@@ -14,6 +14,7 @@ import { AuditReport, AuditSeverity } from "../types/netops";
 import { VULNERABLE_CISCO_CONFIG } from "../data/presets";
 import { computeLineDiff, filterDiffRowsWithContext } from "../utils/diff";
 import { maskSensitiveData } from "../utils/secretMasker";
+import { isLocalSessionToken } from "../utils/authClient";
 import { triggerFileDownload } from "./CodeOutputCard";
 
 type DiffViewMode = "split" | "unified" | "corrected";
@@ -80,6 +81,12 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
     setApiError(null);
 
     try {
+      if (isLocalSessionToken(authToken)) {
+        throw new Error(
+          "L'audit IA Gemini nécessite le serveur backend actif (/api/audit). Vérifiez votre déploiement serveur ou votre connexion."
+        );
+      }
+
       const response = await fetch("/api/audit", {
         method: "POST",
         headers: {
@@ -96,6 +103,11 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
       if (response.status === 401) {
         onAuthExpired();
         return;
+      }
+
+      const ct = response.headers.get("content-type") || "";
+      if (!ct.toLowerCase().includes("application/json")) {
+        throw new Error("Le service d'audit IA (/api/audit) est indisponible sur cet hébergement statique ou hors-ligne.");
       }
 
       const data = await response.json();
