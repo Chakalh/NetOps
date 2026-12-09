@@ -17,6 +17,7 @@ import {
   registerBiometricDevice,
   WebAuthnAttachmentMode,
 } from "../utils/webauthn";
+import { getInstallationId } from "../utils/deviceId";
 import type { PreferredAuthMethod } from "./LockScreen";
 
 interface SecurityModalProps {
@@ -105,7 +106,10 @@ export function SecurityModal({
     try {
       const resp = await fetch(`/api/auth/webauthn/credentials/${encodeURIComponent(id)}`, {
         method: "DELETE",
-        headers: { Authorization: `Bearer ${authToken}` },
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          "X-Device-Id": getInstallationId(),
+        },
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || "Erreur de suppression.");
@@ -140,6 +144,7 @@ export function SecurityModal({
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${authToken}`,
+          "X-Device-Id": getInstallationId(),
         },
         body: JSON.stringify({ currentPin, newPin }),
       });

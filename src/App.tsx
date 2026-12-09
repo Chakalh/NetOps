@@ -42,6 +42,7 @@ import { LockScreen, PreferredAuthMethod } from "./components/LockScreen";
 import { SecurityModal } from "./components/SecurityModal";
 import { OfflineIndicator, PWAInstallButton } from "./components/PWAInstallButton";
 import { BiometricCredentialSummary } from "./utils/webauthn";
+import { getInstallationId } from "./utils/deviceId";
 
 const STORAGE_KEY = "netops_tssr_studio_v1";
 const AUTOLOCK_PREF_KEY = "netops_autolock_minutes";
@@ -153,6 +154,7 @@ export default function App() {
   // In-memory auth session state (never stored in localStorage/sessionStorage)
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [authChecking, setAuthChecking] = useState<boolean>(true);
+  const [authStatusError, setAuthStatusError] = useState<boolean>(false);
   const [requiresSetup, setRequiresSetup] = useState<boolean>(false);
   const [envManagedPin, setEnvManagedPin] = useState<boolean>(false);
   const [hasBiometrics, setHasBiometrics] = useState<boolean>(false);
@@ -216,11 +218,19 @@ export default function App() {
   );
 
   const refreshAuthStatus = useCallback(async (token: string | null) => {
+    setAuthStatusError(false);
     try {
-      const resp = await fetch("/api/auth/status", {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      if (!resp.ok) return;
+      const headers: Record<string, string> = {
+        "X-Device-Id": getInstallationId(),
+      };
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      const resp = await fetch("/api/auth/status", { headers });
+      if (!resp.ok) {
+        setAuthStatusError(true);
+        return;
+      }
       const data = await resp.json();
       setRequiresSetup(Boolean(data.requiresSetup));
       setEnvManagedPin(Boolean(data.envManaged));
@@ -229,7 +239,7 @@ export default function App() {
         setBiometricCreds(data.credentials);
       }
     } catch {
-      // ignore network check failure
+      setAuthStatusError(true);
     } finally {
       setAuthChecking(false);
     }
@@ -414,6 +424,31 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[#0B1120] text-slate-300 flex items-center justify-center text-xs font-mono">
         Initialisation de la session sécurisée…
+      </div>
+    );
+  }
+
+  if (!authToken && authStatusError) {
+    return (
+      <div className="min-h-screen bg-[#0B1120] text-slate-100 flex items-center justify-center p-4">
+        <div className="w-full max-w-sm rounded-2xl border border-slate-800 bg-[#0F172A] p-6 text-center space-y-4">
+          <div className="text-sm font-semibold text-slate-100">
+            Connexion au serveur requise
+          </div>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Impossible de vérifier l'état de cette installation. Vérifiez votre connexion réseau puis réessayez.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setAuthChecking(true);
+              void refreshAuthStatus(null);
+            }}
+            className="w-full h-10 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-xs font-semibold text-slate-950 cursor-pointer"
+          >
+            Réessayer
+          </button>
+        </div>
       </div>
     );
   }

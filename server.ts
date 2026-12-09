@@ -63,14 +63,20 @@ interface StoredWebAuthnCredential {
   createdAt: string;
 }
 
-interface AuthStoreData {
+interface DeviceAuthRecord {
   pinSalt: string | null;
   pinHash: string | null;
   credentials: StoredWebAuthnCredential[];
+  updatedAt: string;
+}
+
+interface AuthStoreData {
+  devices: Record<string, DeviceAuthRecord>;
 }
 
 interface PendingChallenge {
   challenge: string; // base64url
+  deviceId: string;
   rpId: string;
   expectedHost: string;
   expiresAt: number;
@@ -90,28 +96,71 @@ function ensureDataDir() {
   }
 }
 
+function emptyDeviceRecord(): DeviceAuthRecord {
+  return {
+    pinSalt: null,
+    pinHash: null,
+    credentials: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 function readAuthStore(): AuthStoreData {
   try {
     if (fs.existsSync(AUTH_STORE_PATH)) {
       const raw = fs.readFileSync(AUTH_STORE_PATH, "utf-8");
       const parsed = JSON.parse(raw) as Partial<AuthStoreData>;
-      return {
-        pinSalt: typeof parsed.pinSalt === "string" ? parsed.pinSalt : null,
-        pinHash: typeof parsed.pinHash === "string" ? parsed.pinHash : null,
-        credentials: Array.isArray(parsed.credentials) ? parsed.credentials : [],
-      };
+      if (parsed.devices && typeof parsed.devices === "object") {
+        return { devices: parsed.devices };
+      }
     }
   } catch {
     // fallback empty store
   }
-  return { pinSalt: null, pinHash: null, credentials: [] };
+  return { devices: {} };
 }
 
-function writeAuthStore(data: AuthStoreData) {
+function getDeviceRecord(store: AuthStoreData, deviceId: string): DeviceAuthRecord {
+  const existing = store.devices[deviceId];
+  if (existing && typeof existing === "object") {
+    return {
+      pinSalt: typeof existing.pinSalt === "string" ? existing.pinSalt : null,
+      pinHash: typeof existing.pinHash === "string" ? existing.pinHash : null,
+      credentials: Array.isArray(existing.credentials) ? existing.credentials : [],
+      updatedAt: typeof existing.updatedAt === "string" ? existing.updatedAt : new Date().toISOString(),
+    };
+  }
+  return emptyDeviceRecord();
+}
+
+function writeDeviceRecord(store: AuthStoreData, deviceId: string, record: DeviceAuthRecord) {
   ensureDataDir();
+  const nextStore: AuthStoreData = {
+    devices: {
+      ...store.devices,
+      [deviceId]: {
+        ...record,
+        updatedAt: new Date().toISOString(),
+      },
+    },
+  };
   const tmpPath = `${AUTH_STORE_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+  fs.writeFileSync(tmpPath, JSON.stringify(nextStore, null, 2), { mode: 0o600 });
   fs.renameSync(tmpPath, AUTH_STORE_PATH);
+}
+
+function resolveRequestDeviceId(req: express.Request): string {
+  const rawHeader = req.headers["x-device-id"];
+  const candidate =
+    typeof rawHeader === "string"
+      ? rawHeader.trim()
+      : typeof req.body?.deviceId === "string"
+        ? req.body.deviceId.trim()
+        : "";
+  if (/^[a-zA-Z0-9_-]{16,64}$/.test(candidate)) {
+    return candidate;
+  }
+  return "default-device";
 }
 
 function getEnvPin(): string | null {
@@ -129,28 +178,34 @@ function hashPinScrypt(pin: string, saltHex?: string): { salt: string; hash: str
   return { salt, hash: derived };
 }
 
-function verifyPinConstantTime(pin: string, store: AuthStoreData): boolean {
+function verifyPinConstantTime(pin: string, record: DeviceAuthRecord): boolean {
   const envPin = getEnvPin();
   if (envPin) {
     const a = crypto.createHash("sha256").update(pin).digest();
     const b = crypto.createHash("sha256").update(envPin).digest();
     return crypto.timingSafeEqual(a, b);
   }
-  if (!store.pinSalt || !store.pinHash) {
+  if (!record.pinSalt || !record.pinHash) {
     return false;
   }
-  const { hash } = hashPinScrypt(pin, store.pinSalt);
+  const { hash } = hashPinScrypt(pin, record.pinSalt);
   const a = Buffer.from(hash, "hex");
-  const b = Buffer.from(store.pinHash, "hex");
+  const b = Buffer.from(record.pinHash, "hex");
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
 }
 
-function signSessionToken(): { token: string; expiresAt: number } {
+function signSessionToken(deviceId: string): { token: string; expiresAt: number } {
   const now = Date.now();
   const expiresAt = now + SESSION_TTL_MS;
   const payload = Buffer.from(
-    JSON.stringify({ sub: "tssr-operator", iat: now, exp: expiresAt, jti: crypto.randomUUID() })
+    JSON.stringify({
+      sub: "tssr-operator",
+      deviceId,
+      iat: now,
+      exp: expiresAt,
+      jti: crypto.randomUUID(),
+    })
   ).toString("base64url");
   const sig = crypto
     .createHmac("sha256", SESSION_SECRET)
@@ -159,11 +214,11 @@ function signSessionToken(): { token: string; expiresAt: number } {
   return { token: `${payload}.${sig}`, expiresAt };
 }
 
-function verifySessionToken(token: string): boolean {
+function verifySessionToken(token: string): { valid: boolean; deviceId?: string } {
   const parts = token.split(".");
-  if (parts.length !== 2) return false;
+  if (parts.length !== 2) return { valid: false };
   const [payloadB64, sigB64] = parts;
-  if (!payloadB64 || !sigB64) return false;
+  if (!payloadB64 || !sigB64) return { valid: false };
 
   const expectedSig = crypto
     .createHmac("sha256", SESSION_SECRET)
@@ -173,16 +228,23 @@ function verifySessionToken(token: string): boolean {
   const a = Buffer.from(sigB64);
   const b = Buffer.from(expectedSig);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return false;
+    return { valid: false };
   }
 
   try {
     const decoded = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf-8")) as {
       exp?: number;
+      deviceId?: string;
     };
-    return typeof decoded.exp === "number" && decoded.exp > Date.now();
+    if (typeof decoded.exp === "number" && decoded.exp > Date.now()) {
+      return {
+        valid: true,
+        deviceId: typeof decoded.deviceId === "string" ? decoded.deviceId : "default-device",
+      };
+    }
+    return { valid: false };
   } catch {
-    return false;
+    return { valid: false };
   }
 }
 
@@ -253,10 +315,12 @@ function requireAuth(
     return;
   }
   const token = header.slice(7).trim();
-  if (!verifySessionToken(token)) {
+  const verified = verifySessionToken(token);
+  if (!verified.valid) {
     res.status(401).json({ error: "Session expirée ou invalide. Veuillez vous réauthentifier." });
     return;
   }
+  res.locals.authDeviceId = verified.deviceId || "default-device";
   next();
 }
 
@@ -335,20 +399,24 @@ async function startServer() {
   // --- AUTHENTICATION & BIOMETRICS ROUTES ---
 
   app.get("/api/auth/status", (req, res) => {
+    const deviceId = resolveRequestDeviceId(req);
     const store = readAuthStore();
+    const record = getDeviceRecord(store, deviceId);
     const envManaged = Boolean(getEnvPin());
-    const hasStoredPin = Boolean(store.pinHash && store.pinSalt);
+    const hasStoredPin = Boolean(record.pinHash && record.pinSalt);
     const header = req.headers.authorization || "";
-    const authenticated =
-      header.startsWith("Bearer ") && verifySessionToken(header.slice(7).trim());
+    const verified = header.startsWith("Bearer ")
+      ? verifySessionToken(header.slice(7).trim())
+      : { valid: false };
+    const authenticated = verified.valid && verified.deviceId === deviceId;
 
     res.json({
       requiresSetup: !envManaged && !hasStoredPin,
       envManaged,
       authenticated,
-      hasBiometrics: store.credentials.length > 0,
+      hasBiometrics: record.credentials.length > 0,
       credentials: authenticated
-        ? store.credentials.map((c) => ({
+        ? record.credentials.map((c) => ({
             id: c.id,
             label: c.label,
             attachment: c.attachment || "platform",
@@ -359,11 +427,13 @@ async function startServer() {
   });
 
   app.post("/api/auth/setup-pin", (req, res) => {
+    const deviceId = resolveRequestDeviceId(req);
     const envPin = getEnvPin();
     const store = readAuthStore();
-    if (envPin || (store.pinHash && store.pinSalt)) {
+    const record = getDeviceRecord(store, deviceId);
+    if (envPin || (record.pinHash && record.pinSalt)) {
       res.status(409).json({
-        error: "Un code PIN est déjà configuré sur ce poste.",
+        error: "Un code PIN est déjà configuré sur cette installation.",
       });
       return;
     }
@@ -377,18 +447,19 @@ async function startServer() {
     }
 
     const { salt, hash } = hashPinScrypt(pin);
-    writeAuthStore({
-      ...store,
+    writeDeviceRecord(store, deviceId, {
+      ...record,
       pinSalt: salt,
       pinHash: hash,
     });
 
-    const session = signSessionToken();
+    const session = signSessionToken(deviceId);
     res.json({ token: session.token, expiresAt: session.expiresAt });
   });
 
   app.post("/api/auth/verify-pin", (req, res) => {
-    const clientKey = getClientKey(req);
+    const deviceId = resolveRequestDeviceId(req);
+    const clientKey = `${getClientKey(req)}:${deviceId}`;
     const limit = checkRateLimit(clientKey);
     if (!limit.allowed) {
       res.status(429).json({
@@ -405,12 +476,13 @@ async function startServer() {
     }
 
     const store = readAuthStore();
-    if (!getEnvPin() && (!store.pinHash || !store.pinSalt)) {
-      res.status(400).json({ error: "Aucun code PIN configuré." });
+    const record = getDeviceRecord(store, deviceId);
+    if (!getEnvPin() && (!record.pinHash || !record.pinSalt)) {
+      res.status(400).json({ error: "Aucun code PIN configuré sur cette installation." });
       return;
     }
 
-    if (!verifyPinConstantTime(pin, store)) {
+    if (!verifyPinConstantTime(pin, record)) {
       const fail = recordAuthFailure(clientKey);
       if (fail.locked) {
         res.status(429).json({
@@ -426,7 +498,7 @@ async function startServer() {
     }
 
     clearAuthFailures(clientKey);
-    const session = signSessionToken();
+    const session = signSessionToken(deviceId);
     res.json({ token: session.token, expiresAt: session.expiresAt });
   });
 
@@ -438,6 +510,7 @@ async function startServer() {
       return;
     }
 
+    const deviceId = String(res.locals.authDeviceId || "default-device");
     const currentPin = typeof req.body?.currentPin === "string" ? req.body.currentPin.trim() : "";
     const newPin = typeof req.body?.newPin === "string" ? req.body.newPin.trim() : "";
 
@@ -449,14 +522,15 @@ async function startServer() {
     }
 
     const store = readAuthStore();
-    if (!verifyPinConstantTime(currentPin, store)) {
+    const record = getDeviceRecord(store, deviceId);
+    if (!verifyPinConstantTime(currentPin, record)) {
       res.status(401).json({ error: "Code PIN actuel incorrect." });
       return;
     }
 
     const { salt, hash } = hashPinScrypt(newPin);
-    writeAuthStore({
-      ...store,
+    writeDeviceRecord(store, deviceId, {
+      ...record,
       pinSalt: salt,
       pinHash: hash,
     });
@@ -468,7 +542,9 @@ async function startServer() {
 
   app.post("/api/auth/webauthn/register-options", requireAuth, (req, res) => {
     cleanupExpiredChallenges();
+    const deviceId = String(res.locals.authDeviceId || "default-device");
     const store = readAuthStore();
+    const record = getDeviceRecord(store, deviceId);
     const hostname = resolveRequestHostname(req);
     const challenge = crypto.randomBytes(32).toString("base64url");
     const challengeId = crypto.randomUUID();
@@ -476,6 +552,7 @@ async function startServer() {
 
     pendingChallenges.set(challengeId, {
       challenge,
+      deviceId,
       rpId: hostname,
       expectedHost: hostname,
       expiresAt: Date.now() + CHALLENGE_TTL_MS,
@@ -512,7 +589,7 @@ async function startServer() {
         ],
         timeout: 60000,
         attestation: "none",
-        excludeCredentials: store.credentials.map((c) => ({
+        excludeCredentials: record.credentials.map((c) => ({
           id: c.id,
           type: "public-key",
         })),
@@ -536,9 +613,10 @@ async function startServer() {
       return;
     }
 
+    const deviceId = String(res.locals.authDeviceId || "default-device");
     const pending = pendingChallenges.get(challengeId);
     pendingChallenges.delete(challengeId);
-    if (!pending || pending.expiresAt <= Date.now()) {
+    if (!pending || pending.expiresAt <= Date.now() || pending.deviceId !== deviceId) {
       res.status(400).json({ error: "Défi biométrique expiré. Veuillez réessayer." });
       return;
     }
@@ -569,13 +647,14 @@ async function startServer() {
       });
 
       const store = readAuthStore();
+      const record = getDeviceRecord(store, deviceId);
       const safeLabel =
         typeof label === "string" && label.trim().length > 0
           ? label.trim().slice(0, 64)
           : "Authentificateur biométrique";
       const safeAttachment = attachment === "any" ? "any" : "platform";
 
-      const filtered = store.credentials.filter((c) => c.id !== credentialId);
+      const filtered = record.credentials.filter((c) => c.id !== credentialId);
       filtered.push({
         id: credentialId,
         label: safeLabel,
@@ -586,7 +665,7 @@ async function startServer() {
         createdAt: new Date().toISOString(),
       });
 
-      writeAuthStore({ ...store, credentials: filtered });
+      writeDeviceRecord(store, deviceId, { ...record, credentials: filtered });
       res.json({
         ok: true,
         credentials: filtered.map((c) => ({
@@ -603,9 +682,11 @@ async function startServer() {
 
   app.post("/api/auth/webauthn/login-options", (req, res) => {
     cleanupExpiredChallenges();
+    const deviceId = resolveRequestDeviceId(req);
     const store = readAuthStore();
-    if (store.credentials.length === 0) {
-      res.status(404).json({ error: "Aucun appareil biométrique enregistré." });
+    const record = getDeviceRecord(store, deviceId);
+    if (record.credentials.length === 0) {
+      res.status(404).json({ error: "Aucun appareil biométrique enregistré sur cette installation." });
       return;
     }
 
@@ -615,12 +696,13 @@ async function startServer() {
 
     pendingChallenges.set(challengeId, {
       challenge,
+      deviceId,
       rpId: hostname,
       expectedHost: hostname,
       expiresAt: Date.now() + CHALLENGE_TTL_MS,
     });
 
-    const hasAnyCrossPlatform = store.credentials.some((c) => c.attachment === "any");
+    const hasAnyCrossPlatform = record.credentials.some((c) => c.attachment === "any");
     res.json({
       challengeId,
       options: {
@@ -628,7 +710,7 @@ async function startServer() {
         timeout: 60000,
         rpId: hostname,
         userVerification: hasAnyCrossPlatform ? "preferred" : "required",
-        allowCredentials: store.credentials.map((c) => ({
+        allowCredentials: record.credentials.map((c) => ({
           id: c.id,
           type: "public-key",
         })),
@@ -637,7 +719,8 @@ async function startServer() {
   });
 
   app.post("/api/auth/webauthn/login-verify", (req, res) => {
-    const clientKey = getClientKey(req);
+    const deviceId = resolveRequestDeviceId(req);
+    const clientKey = `${getClientKey(req)}:${deviceId}`;
     const limit = checkRateLimit(clientKey);
     if (!limit.allowed) {
       res.status(429).json({
@@ -664,20 +747,21 @@ async function startServer() {
 
     const pending = pendingChallenges.get(challengeId);
     pendingChallenges.delete(challengeId);
-    if (!pending || pending.expiresAt <= Date.now()) {
+    if (!pending || pending.expiresAt <= Date.now() || pending.deviceId !== deviceId) {
       res.status(400).json({ error: "Défi biométrique expiré. Veuillez réessayer." });
       return;
     }
 
     const store = readAuthStore();
-    const credIndex = store.credentials.findIndex((c) => c.id === credentialId);
+    const record = getDeviceRecord(store, deviceId);
+    const credIndex = record.credentials.findIndex((c) => c.id === credentialId);
     if (credIndex === -1) {
       recordAuthFailure(clientKey);
       res.status(401).json({ error: "Identifiant biométrique inconnu." });
       return;
     }
 
-    const cred = store.credentials[credIndex];
+    const cred = record.credentials[credIndex];
 
     try {
       const clientDataBuf = Buffer.from(clientDataJSON, "base64url");
@@ -755,12 +839,13 @@ async function startServer() {
       }
 
       if (signCount > cred.signCount) {
-        store.credentials[credIndex] = { ...cred, signCount };
-        writeAuthStore(store);
+        const nextCredentials = [...record.credentials];
+        nextCredentials[credIndex] = { ...cred, signCount };
+        writeDeviceRecord(store, deviceId, { ...record, credentials: nextCredentials });
       }
 
       clearAuthFailures(clientKey);
-      const session = signSessionToken();
+      const session = signSessionToken(deviceId);
       res.json({ token: session.token, expiresAt: session.expiresAt });
     } catch {
       recordAuthFailure(clientKey);
@@ -769,10 +854,12 @@ async function startServer() {
   });
 
   app.delete("/api/auth/webauthn/credentials/:id", requireAuth, (req, res) => {
+    const deviceId = String(res.locals.authDeviceId || "default-device");
     const targetId = req.params.id;
     const store = readAuthStore();
-    const nextCreds = store.credentials.filter((c) => c.id !== targetId);
-    writeAuthStore({ ...store, credentials: nextCreds });
+    const record = getDeviceRecord(store, deviceId);
+    const nextCreds = record.credentials.filter((c) => c.id !== targetId);
+    writeDeviceRecord(store, deviceId, { ...record, credentials: nextCreds });
     res.json({
       ok: true,
       credentials: nextCreds.map((c) => ({

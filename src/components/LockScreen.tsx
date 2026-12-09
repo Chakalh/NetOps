@@ -18,6 +18,7 @@ import {
   registerBiometricDevice,
   WebAuthnAttachmentMode,
 } from "../utils/webauthn";
+import { getInstallationId } from "../utils/deviceId";
 import { PWAInstallButton } from "./PWAInstallButton";
 
 export type PreferredAuthMethod = "pin" | "biometric";
@@ -158,7 +159,10 @@ export function LockScreen({
       try {
         const resp = await fetch("/api/auth/setup-pin", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-Device-Id": getInstallationId(),
+          },
           body: JSON.stringify({ pin }),
         });
         const data = await resp.json();
@@ -193,7 +197,10 @@ export function LockScreen({
     try {
       const resp = await fetch("/api/auth/verify-pin", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Device-Id": getInstallationId(),
+        },
         body: JSON.stringify({ pin }),
       });
       const data = await resp.json();
@@ -291,8 +298,8 @@ export function LockScreen({
                 ? "Activer la biométrie ?"
                 : requiresSetup
                   ? setupStep === "enter"
-                    ? "Définir votre code PIN d'accès"
-                    : "Confirmer votre code PIN"
+                    ? "Première installation : choisissez votre code PIN"
+                    : "Confirmez votre code PIN"
                   : "Accès sécurisé requis"}
             </h1>
             <p className="text-xs text-slate-400 max-w-xs mx-auto leading-relaxed">
@@ -300,10 +307,25 @@ export function LockScreen({
                 ? "Votre code PIN est enregistré. Choisissez si vous souhaitez également déverrouiller la console par biométrie ou Passkey."
                 : requiresSetup
                   ? setupStep === "enter"
-                    ? "Choisissez un code PIN de 4 à 8 chiffres pour protéger vos plans d'adressage, configurations et audits."
+                    ? "Choisissez librement un code PIN personnel (4 à 8 chiffres) pour sécuriser cette installation."
                     : "Ressaisissez le même code PIN pour valider son enregistrement sécurisé."
                   : "Sélectionnez votre mode d'authentification (Code PIN ou Biométrie / Passkey)."}
             </p>
+            {requiresSetup && (
+              <div className="pt-1 flex items-center justify-center gap-2 text-[11px] font-mono text-cyan-300">
+                <span className={setupStep === "enter" ? "font-semibold text-cyan-300" : "text-slate-400"}>
+                  1. Choisir PIN
+                </span>
+                <span className="text-slate-600">·</span>
+                <span className={setupStep === "confirm" ? "font-semibold text-cyan-300" : "text-slate-400"}>
+                  2. Confirmer
+                </span>
+                <span className="text-slate-600">·</span>
+                <span className={setupStep === "biometric-offer" ? "font-semibold text-emerald-300" : "text-slate-400"}>
+                  3. Biométrie
+                </span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -580,6 +602,21 @@ export function LockScreen({
                 {submitting ? "..." : requiresSetup && setupStep === "enter" ? "Suivant" : "Valider"}
               </button>
             </div>
+
+            {requiresSetup && setupStep === "confirm" && (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => {
+                  setError(null);
+                  setConfirmPin("");
+                  setSetupStep("enter");
+                }}
+                className="w-full h-9 rounded-lg bg-slate-800/80 hover:bg-slate-800 text-xs font-medium text-slate-300 border border-slate-700 transition-colors cursor-pointer"
+              >
+                Modifier le code PIN choisi
+              </button>
+            )}
           </>
         )}
 

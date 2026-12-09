@@ -1,3 +1,5 @@
+import { getInstallationId } from "./deviceId";
+
 export interface BiometricCredentialSummary {
   id: string;
   label: string;
@@ -98,6 +100,7 @@ export async function registerBiometricDevice(
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${authToken}`,
+      "X-Device-Id": getInstallationId(),
     },
     body: JSON.stringify({ attachment }),
   });
@@ -153,6 +156,7 @@ export async function registerBiometricDevice(
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${authToken}`,
+      "X-Device-Id": getInstallationId(),
     },
     body: JSON.stringify({
       challengeId: optData.challengeId,
@@ -179,7 +183,10 @@ export async function authenticateWithBiometrics(): Promise<{
 }> {
   const optResp = await fetch("/api/auth/webauthn/login-options", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Device-Id": getInstallationId(),
+    },
   });
   const optData = await optResp.json();
   if (!optResp.ok) {
@@ -212,7 +219,10 @@ export async function authenticateWithBiometrics(): Promise<{
 
   const verifyResp = await fetch("/api/auth/webauthn/login-verify", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Device-Id": getInstallationId(),
+    },
     body: JSON.stringify({
       challengeId: optData.challengeId,
       credentialId: arrayBufferToBase64Url(assertion.rawId),
