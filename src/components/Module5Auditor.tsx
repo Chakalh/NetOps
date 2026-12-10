@@ -15,6 +15,7 @@ import { VULNERABLE_CISCO_CONFIG } from "../data/presets";
 import { computeLineDiff, filterDiffRowsWithContext } from "../utils/diff";
 import { maskSensitiveData } from "../utils/secretMasker";
 import { isLocalSessionToken } from "../utils/authClient";
+import { runLocalStaticAudit } from "../utils/localStaticAudit";
 import { triggerFileDownload } from "./CodeOutputCard";
 
 type DiffViewMode = "split" | "unified" | "corrected";
@@ -126,6 +127,18 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
     } finally {
       setIsAnalyzing(false);
     }
+  };
+
+  const runOfflineStaticAudit = () => {
+    const payloadConfig = maskSecrets ? maskPreview.maskedText : rawConfig;
+    if (!payloadConfig.trim()) {
+      setApiError("Veuillez coller ou importer une configuration avant de lancer l'audit.");
+      return;
+    }
+    setApiError(null);
+    const localReport = runLocalStaticAudit(payloadConfig, equipmentType, auditStandard);
+    setAuditedSourceText(payloadConfig);
+    setReport(localReport);
   };
 
   const diffResult = useMemo(() => {
@@ -301,20 +314,41 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={runAudit}
-            disabled={isAnalyzing || !rawConfig.trim()}
-            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 transition-colors cursor-pointer"
-          >
-            <ShieldCheck className="w-4 h-4" />
-            <span>{isAnalyzing ? "Audit Gemini en cours…" : "Lancer l'audit de sécurité"}</span>
-          </button>
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={runAudit}
+              disabled={isAnalyzing || !rawConfig.trim()}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 transition-colors cursor-pointer"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span>{isAnalyzing ? "Audit Gemini en cours…" : "Lancer l'audit IA Gemini"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={runOfflineStaticAudit}
+              disabled={isAnalyzing || !rawConfig.trim()}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+            >
+              <FileCode2 className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Audit statique local (ANSSI/CIS, sans clé API)</span>
+            </button>
+          </div>
 
           {apiError && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300 flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{apiError}</span>
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300 space-y-2">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{apiError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={runOfflineStaticAudit}
+                className="w-full px-3 py-1.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-semibold cursor-pointer"
+              >
+                Utiliser l'audit statique local gratuit (hors-ligne)
+              </button>
             </div>
           )}
         </div>

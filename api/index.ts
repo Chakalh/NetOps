@@ -380,6 +380,10 @@ app.post("/api/auth/change-pin", requireAuth, (req, res) => {
   res.json({ ok: true, vaultBlob: signBlob(nextVault) });
 });
 
+app.post("/api/auth/reset", requireAuth, (_req, res) => {
+  res.json({ ok: true });
+});
+
 app.post("/api/auth/webauthn/register-options", requireAuth, (req, res) => {
   const deviceId = String(res.locals.authDeviceId || "default-device");
   const vault = extractVaultBlob(req, deviceId);

@@ -670,6 +670,15 @@ export default function App() {
         autoLockMinutes={autoLockMinutes}
         onAutoLockMinutesChange={handleAutoLockChange}
         onLockNow={lockSession}
+        onResetUnlock={() => {
+          setAuthToken(null);
+          setBiometricCreds([]);
+          setHasBiometrics(false);
+          setPreferredAuthMethod("pin");
+          setRequiresSetup(true);
+          setSecurityModalOpen(false);
+          void refreshAuthStatus(null);
+        }}
       />
 
       {/* Mobile Bottom Tab Bar (Android & iOS thumb navigation) */}

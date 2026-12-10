@@ -1,4 +1,4 @@
-import { getInstallationId } from "./deviceId";
+import { getInstallationId, resetCurrentInstallationId } from "./deviceId";
 
 export type AuthBackendMode = "server" | "serverless" | "local";
 
@@ -387,4 +387,24 @@ export async function changeInstallationPin(
     pinHash: updated.hash,
     updatedAt: new Date().toISOString(),
   });
+}
+
+export async function resetInstallationAuth(
+  authToken: string,
+  mode: AuthBackendMode
+): Promise<void> {
+  if (mode !== "local" && !isLocalSessionToken(authToken)) {
+    try {
+      await fetch("/api/auth/reset", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          "X-Device-Id": getInstallationId(),
+        },
+      });
+    } catch {
+      // Proceed with local installation reset even if offline
+    }
+  }
+  resetCurrentInstallationId();
 }

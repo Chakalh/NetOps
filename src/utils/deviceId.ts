@@ -1,7 +1,10 @@
 const BROWSER_INSTALL_KEY = "netops_install_id_browser_v1";
 const STANDALONE_INSTALL_KEY = "netops_install_id_standalone_v1";
+const AUTH_METHOD_PREF_KEY = "netops_auth_method_pref";
+const LOCAL_VAULT_PREFIX = "netops_local_vault_v1_";
+const SERVER_VAULT_BLOB_PREFIX = "netops_server_vault_blob_v1_";
 
-function isStandaloneMode(): boolean {
+export function isStandaloneMode(): boolean {
   if (typeof window === "undefined") return false;
   return (
     window.matchMedia("(display-mode: standalone)").matches ||
@@ -25,6 +28,16 @@ function generateInstallationUuid(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function clearVaultDataForDeviceId(deviceId: string | null) {
+  if (!deviceId) return;
+  try {
+    localStorage.removeItem(`${LOCAL_VAULT_PREFIX}${deviceId}`);
+    localStorage.removeItem(`${SERVER_VAULT_BLOB_PREFIX}${deviceId}`);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function getInstallationId(): string {
   const storageKey = isStandaloneMode() ? STANDALONE_INSTALL_KEY : BROWSER_INSTALL_KEY;
   try {
@@ -37,5 +50,38 @@ export function getInstallationId(): string {
     return created;
   } catch {
     return "fallback-ephemeral-device";
+  }
+}
+
+/**
+ * Called automatically when the PWA is installed (appinstalled / accepted prompt)
+ * so the newly installed app always starts with a fresh PIN & biometric setup.
+ */
+export function resetStandaloneInstallationId(): void {
+  try {
+    const oldStandaloneId = localStorage.getItem(STANDALONE_INSTALL_KEY);
+    clearVaultDataForDeviceId(oldStandaloneId);
+    const freshId = generateInstallationUuid();
+    localStorage.setItem(STANDALONE_INSTALL_KEY, freshId);
+    localStorage.setItem(AUTH_METHOD_PREF_KEY, "pin");
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/**
+ * Resets the active installation's unlock configuration (PIN, biometrics, preferred method)
+ * and issues a fresh installation identifier.
+ */
+export function resetCurrentInstallationId(): void {
+  const storageKey = isStandaloneMode() ? STANDALONE_INSTALL_KEY : BROWSER_INSTALL_KEY;
+  try {
+    const oldId = localStorage.getItem(storageKey);
+    clearVaultDataForDeviceId(oldId);
+    const freshId = generateInstallationUuid();
+    localStorage.setItem(storageKey, freshId);
+    localStorage.setItem(AUTH_METHOD_PREF_KEY, "pin");
+  } catch {
+    // ignore storage errors
   }
 }

@@ -538,6 +538,19 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.post("/api/auth/reset", requireAuth, (req, res) => {
+    if (getEnvPin()) {
+      res.status(400).json({
+        error: "Le code PIN est géré par la variable d'environnement APP_ACCESS_PIN.",
+      });
+      return;
+    }
+    const deviceId = String(res.locals.authDeviceId || "default-device");
+    const store = readAuthStore();
+    writeDeviceRecord(store, deviceId, emptyDeviceRecord());
+    res.json({ ok: true });
+  });
+
   // --- WEBAUTHN BIOMETRICS ROUTES ---
 
   app.post("/api/auth/webauthn/register-options", requireAuth, (req, res) => {
