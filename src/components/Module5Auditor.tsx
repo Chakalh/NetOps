@@ -1,4 +1,4 @@
-import { ChangeEvent, DragEvent, useMemo, useState } from "react";
+import { ChangeEvent, DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -19,6 +19,19 @@ import { runLocalStaticAudit } from "../utils/localStaticAudit";
 import { triggerFileDownload } from "./CodeOutputCard";
 
 type DiffViewMode = "split" | "unified" | "corrected";
+
+const QUOTA_TOKEN_STORAGE_KEY = "netops_audit_quota_token_v1";
+const DEFAULT_MAX_CHARS = 8000;
+
+interface AuditQuotaInfo {
+  configured: boolean;
+  limit: number;
+  used: number;
+  remaining: number;
+  resetAt: number;
+  maxChars: number;
+  quotaToken?: string;
+}
 
 interface Module5AuditorProps {
   authToken: string;
@@ -47,10 +60,77 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
   const [copiedCorrected, setCopiedCorrected] = useState<boolean>(false);
   const [copiedDiffPatch, setCopiedDiffPatch] = useState<boolean>(false);
 
+  const [quotaInfo, setQuotaInfo] = useState<AuditQuotaInfo | null>(null);
+  const [quotaToken, setQuotaToken] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(QUOTA_TOKEN_STORAGE_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+
+  const quotaTokenRef = useRef<string>(quotaToken);
+  quotaTokenRef.current = quotaToken;
+
+  const persistQuotaToken = useCallback((token?: string) => {
+    if (!token) return;
+    quotaTokenRef.current = token;
+    setQuotaToken(token);
+    try {
+      window.localStorage.setItem(QUOTA_TOKEN_STORAGE_KEY, token);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
   const maskPreview = useMemo(() => {
     if (!maskSecrets || !rawConfig) return { maskedText: rawConfig, maskedCount: 0 };
     return maskSensitiveData(rawConfig, maskPublicIps);
   }, [rawConfig, maskSecrets, maskPublicIps]);
+
+  const effectivePayload = maskSecrets ? maskPreview.maskedText : rawConfig;
+  const maxChars = quotaInfo?.maxChars ?? DEFAULT_MAX_CHARS;
+  const isOverCharLimit = effectivePayload.trim().length > maxChars;
+  const isLocalOffline = isLocalSessionToken(authToken);
+
+  const refreshQuota = useCallback(async () => {
+    if (!authToken || isLocalSessionToken(authToken)) {
+      setQuotaInfo(null);
+      return;
+    }
+
+    try {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${authToken}`,
+      };
+      if (quotaTokenRef.current) {
+        headers["X-Audit-Quota"] = quotaTokenRef.current;
+      }
+
+      const response = await fetch("/api/audit/quota", { headers });
+      if (response.status === 401) {
+        onAuthExpired();
+        return;
+      }
+
+      const ct = response.headers.get("content-type") || "";
+      if (!response.ok || !ct.toLowerCase().includes("application/json")) {
+        return;
+      }
+
+      const data = (await response.json()) as AuditQuotaInfo;
+      setQuotaInfo(data);
+      if (data.quotaToken && data.quotaToken !== quotaTokenRef.current) {
+        persistQuotaToken(data.quotaToken);
+      }
+    } catch {
+      // Ignore transient network errors when checking quota
+    }
+  }, [authToken, onAuthExpired, persistQuotaToken]);
+
+  useEffect(() => {
+    void refreshQuota();
+  }, [refreshQuota]);
 
   const handleFileRead = async (file: File) => {
     const content = await file.text();
@@ -72,9 +152,16 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
   };
 
   const runAudit = async () => {
-    const payloadConfig = maskSecrets ? maskPreview.maskedText : rawConfig;
+    const payloadConfig = effectivePayload;
     if (!payloadConfig.trim()) {
       setApiError("Veuillez coller ou importer une configuration avant de lancer l'audit.");
+      return;
+    }
+
+    if (payloadConfig.trim().length > maxChars) {
+      setApiError(
+        `Configuration trop volumineuse (${payloadConfig.trim().length} caractères). Limite d'accès IA restreint : ${maxChars} caractères maximum.`
+      );
       return;
     }
 
@@ -82,22 +169,28 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
     setApiError(null);
 
     try {
-      if (isLocalSessionToken(authToken)) {
+      if (isLocalOffline) {
         throw new Error(
-          "L'audit IA Gemini nécessite le serveur backend actif (/api/audit). Vérifiez votre déploiement serveur ou votre connexion."
+          "L'audit IA Gemini nécessite le serveur backend actif (/api/audit). Utilisez l'audit statique local ci-dessous."
         );
+      }
+
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${authToken}`,
+      };
+      if (quotaToken) {
+        headers["X-Audit-Quota"] = quotaToken;
       }
 
       const response = await fetch("/api/audit", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${authToken}`,
-        },
+        headers,
         body: JSON.stringify({
           configText: payloadConfig,
           equipmentType,
           auditStandard,
+          quotaToken: quotaToken || undefined,
         }),
       });
 
@@ -108,10 +201,28 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
 
       const ct = response.headers.get("content-type") || "";
       if (!ct.toLowerCase().includes("application/json")) {
-        throw new Error("Le service d'audit IA (/api/audit) est indisponible sur cet hébergement statique ou hors-ligne.");
+        throw new Error(
+          "Le service d'audit IA (/api/audit) est indisponible sur cet hébergement statique ou hors-ligne."
+        );
       }
 
       const data = await response.json();
+      if (data?.quota) {
+        const nextQuota: AuditQuotaInfo = {
+          configured: quotaInfo?.configured ?? true,
+          limit: data.quota.limit,
+          used: data.quota.used,
+          remaining: data.quota.remaining,
+          resetAt: data.quota.resetAt,
+          maxChars: data.quota.maxChars ?? maxChars,
+          quotaToken: data.quota.quotaToken,
+        };
+        setQuotaInfo(nextQuota);
+        if (nextQuota.quotaToken) {
+          persistQuotaToken(nextQuota.quotaToken);
+        }
+      }
+
       if (!response.ok) {
         throw new Error(data.error || `Erreur serveur (${response.status})`);
       }
@@ -239,6 +350,16 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
               className="w-full p-4 bg-[#080D1A] text-slate-100 font-mono text-xs leading-6 focus:outline-none resize-y"
             />
           </div>
+
+          <div className="px-4 py-2 border-t border-slate-800 bg-[#0B1222] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+            <span className="text-slate-400">
+              Périmètre IA : audit réseau, pare-feu &amp; scripts système uniquement
+            </span>
+            <span className={isOverCharLimit ? "text-rose-400 font-semibold" : "text-slate-300"}>
+              {effectivePayload.trim().length.toLocaleString("fr-FR")} /{" "}
+              {maxChars.toLocaleString("fr-FR")} caractères (limite IA)
+            </span>
+          </div>
         </div>
 
         {/* Audit Controls */}
@@ -314,12 +435,46 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
             </div>
           </div>
 
+          {/* Shared Restricted Gemini Access Info */}
+          <div className="rounded-lg border border-slate-800 bg-[#080D1A] px-3 py-2.5 text-[11px] space-y-1">
+            {isLocalOffline ? (
+              <p className="text-amber-300">
+                Mode hors-ligne : l&apos;IA Gemini nécessite le serveur actif ; utilisez l&apos;audit statique local ci-dessous.
+              </p>
+            ) : quotaInfo && !quotaInfo.configured ? (
+              <p className="text-amber-300">
+                Clé serveur <span className="font-mono">GEMINI_API_KEY</span> non configurée : ajoutez-la une seule fois dans les Secrets serveur ou les variables d&apos;environnement Vercel pour activer l&apos;accès IA partagé (ou utilisez l&apos;audit statique local ci-dessous).
+              </p>
+            ) : quotaInfo ? (
+              <div className="flex items-center justify-between gap-2 font-mono tabular-nums">
+                <span className="text-slate-300">Accès IA partagé restreint</span>
+                <span
+                  className={
+                    quotaInfo.remaining > 0 ? "text-cyan-300 font-semibold" : "text-rose-400 font-semibold"
+                  }
+                >
+                  {quotaInfo.remaining}/{quotaInfo.limit} audit(s)/h
+                </span>
+              </div>
+            ) : (
+              <p className="text-slate-400">
+                Accès IA partagé restreint : max {maxChars.toLocaleString("fr-FR")} car. / audit.
+              </p>
+            )}
+          </div>
+
           <div className="space-y-2">
             <button
               type="button"
               onClick={runAudit}
-              disabled={isAnalyzing || !rawConfig.trim()}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 transition-colors cursor-pointer"
+              disabled={
+                isAnalyzing ||
+                !rawConfig.trim() ||
+                isLocalOffline ||
+                isOverCharLimit ||
+                (quotaInfo !== null && (!quotaInfo.configured || quotaInfo.remaining <= 0))
+              }
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 transition-colors cursor-pointer"
             >
               <ShieldCheck className="w-4 h-4" />
               <span>{isAnalyzing ? "Audit Gemini en cours…" : "Lancer l'audit IA Gemini"}</span>

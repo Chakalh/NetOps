@@ -660,8 +660,57 @@ app.delete("/api/auth/webauthn/credentials/:id", requireAuth, (req, res) => {
   });
 });
 
+const AUDIT_MAX_CHARS = Math.max(1000, Number(process.env.AUDIT_MAX_CHARS || 8000));
+const AUDIT_QUOTA_MAX = Math.max(1, Number(process.env.AUDIT_MAX_REQUESTS_PER_HOUR || 5));
+const AUDIT_QUOTA_WINDOW_MS = 60 * 60 * 1000;
+
+interface SignedAuditQuotaPayload {
+  deviceId: string;
+  timestamps: number[];
+}
+
+function readSignedAuditTimestamps(req: express.Request, deviceId: string): number[] {
+  const raw =
+    (typeof req.headers["x-audit-quota"] === "string" && req.headers["x-audit-quota"].trim()) ||
+    (typeof req.body?.quotaToken === "string" && req.body.quotaToken.trim()) ||
+    "";
+  if (!raw) return [];
+  const parsed = verifyBlob<SignedAuditQuotaPayload>(raw);
+  if (!parsed || parsed.deviceId !== deviceId || !Array.isArray(parsed.timestamps)) {
+    return [];
+  }
+  const cutoff = Date.now() - AUDIT_QUOTA_WINDOW_MS;
+  return parsed.timestamps.filter((t) => typeof t === "number" && t > cutoff);
+}
+
+function buildQuotaSummary(deviceId: string, timestamps: number[]) {
+  const now = Date.now();
+  const used = timestamps.length;
+  const remaining = Math.max(0, AUDIT_QUOTA_MAX - used);
+  const resetAt = timestamps.length > 0 ? timestamps[0] + AUDIT_QUOTA_WINDOW_MS : now + AUDIT_QUOTA_WINDOW_MS;
+  return {
+    limit: AUDIT_QUOTA_MAX,
+    used,
+    remaining,
+    resetAt,
+    maxChars: AUDIT_MAX_CHARS,
+    quotaToken: signBlob<SignedAuditQuotaPayload>({ deviceId, timestamps }),
+  };
+}
+
+app.get("/api/audit/quota", requireAuth, (req, res) => {
+  const deviceId = String(res.locals.authDeviceId || "default-device");
+  const timestamps = readSignedAuditTimestamps(req, deviceId);
+  const apiKey = process.env.GEMINI_API_KEY;
+  const configured = Boolean(apiKey && apiKey !== "MY_GEMINI_API_KEY");
+  res.json({
+    configured,
+    ...buildQuotaSummary(deviceId, timestamps),
+  });
+});
+
 app.post("/api/audit", requireAuth, async (req, res) => {
-  const body = req.body as AuditRequestBody;
+  const body = req.body as AuditRequestBody & { quotaToken?: string };
   const configText = (body?.configText || "").trim();
   const equipmentType = body?.equipmentType || "Auto-détection";
   const auditStandard = body?.auditStandard || "Bonnes pratiques ANSSI";
@@ -671,17 +720,39 @@ app.post("/api/audit", requireAuth, async (req, res) => {
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
-    res.status(503).json({
-      error: "Clé API Gemini non configurée côté serveur. Ajoutez GEMINI_API_KEY dans les variables d'environnement Vercel.",
+  if (configText.length > AUDIT_MAX_CHARS) {
+    res.status(400).json({
+      error: `Configuration trop volumineuse (${configText.length} caractères). Limite d'accès restreint : ${AUDIT_MAX_CHARS} caractères maximum.`,
     });
     return;
   }
 
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+    res.status(503).json({
+      error: "Clé API Gemini serveur non configurée. Ajoutez GEMINI_API_KEY dans les variables d'environnement Vercel ou utilisez l'audit statique local gratuit.",
+    });
+    return;
+  }
+
+  const deviceId = String(res.locals.authDeviceId || "default-device");
+  const prevTimestamps = readSignedAuditTimestamps(req, deviceId);
+  if (prevTimestamps.length >= AUDIT_QUOTA_MAX) {
+    const quota = buildQuotaSummary(deviceId, prevTimestamps);
+    const retryMin = Math.max(1, Math.ceil((quota.resetAt - Date.now()) / 60000));
+    res.status(429).json({
+      error: `Quota d'accès IA restreint atteint (${AUDIT_QUOTA_MAX} audits/heure). Réessayez dans ${retryMin} min ou utilisez l'audit statique local gratuit.`,
+      quota,
+    });
+    return;
+  }
+
+  const nextTimestamps = [...prevTimestamps, Date.now()];
+  const quota = buildQuotaSummary(deviceId, nextTimestamps);
+
   const ai = new GoogleGenAI({ apiKey });
-  const systemInstruction = `Tu es un auditeur cybersécurité et architecte systèmes & réseaux senior (niveau TSSR/Ingénieur NOC, référentiels ANSSI / CIS Benchmarks).
-Analyse la configuration fournie en français technique précis.
+  const systemInstruction = `Tu es exclusivement un auditeur cybersécurité et architecte systèmes & réseaux senior (niveau TSSR/Ingénieur NOC, référentiels ANSSI / CIS Benchmarks).
+Périmètre strict : n'analyse uniquement que des configurations réseau, pare-feu, switch, routeur ou scripts d'administration système. Refuse poliment toute requête hors-sujet en renvoyant un score de 0 et un constat Info.
 Critères obligatoires :
 1. Détecte l'équipement ou la plateforme exacte si "Auto-détection" est sélectionné.
 2. Évalue la conformité et la sécurité selon le niveau exigé (${auditStandard}), en attribuant un score réaliste sur 100.
@@ -703,6 +774,7 @@ ${configText}
       contents: prompt,
       config: {
         systemInstruction,
+        maxOutputTokens: 4096,
         thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
         responseMimeType: "application/json",
         responseSchema: {
@@ -740,7 +812,10 @@ ${configText}
       return;
     }
 
-    res.json(JSON.parse(rawText));
+    res.json({
+      ...JSON.parse(rawText),
+      quota,
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Erreur inconnue lors de l'audit.";
     let status = 500;

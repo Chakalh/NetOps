@@ -286,6 +286,63 @@ function clearAuthFailures(clientKey: string) {
   authRateLimits.delete(clientKey);
 }
 
+const AUDIT_MAX_CHARS = Math.max(1000, Number(process.env.AUDIT_MAX_CHARS || 8000));
+const AUDIT_QUOTA_MAX = Math.max(1, Number(process.env.AUDIT_MAX_REQUESTS_PER_HOUR || 5));
+const AUDIT_QUOTA_WINDOW_MS = 60 * 60 * 1000;
+
+interface AuditQuotaEntry {
+  timestamps: number[];
+}
+
+const auditQuotaMap = new Map<string, AuditQuotaEntry>();
+
+function getAuditQuotaStatus(key: string): {
+  limit: number;
+  used: number;
+  remaining: number;
+  resetAt: number;
+  maxChars: number;
+} {
+  const now = Date.now();
+  const cutoff = now - AUDIT_QUOTA_WINDOW_MS;
+  const entry = auditQuotaMap.get(key);
+  const valid = entry ? entry.timestamps.filter((t) => t > cutoff) : [];
+  if (entry && valid.length !== entry.timestamps.length) {
+    auditQuotaMap.set(key, { timestamps: valid });
+  }
+  const used = valid.length;
+  const remaining = Math.max(0, AUDIT_QUOTA_MAX - used);
+  const resetAt = valid.length > 0 ? valid[0] + AUDIT_QUOTA_WINDOW_MS : now + AUDIT_QUOTA_WINDOW_MS;
+  return { limit: AUDIT_QUOTA_MAX, used, remaining, resetAt, maxChars: AUDIT_MAX_CHARS };
+}
+
+function consumeAuditQuota(key: string): {
+  allowed: boolean;
+  limit: number;
+  used: number;
+  remaining: number;
+  resetAt: number;
+  maxChars: number;
+} {
+  const status = getAuditQuotaStatus(key);
+  if (status.remaining <= 0) {
+    return { allowed: false, ...status };
+  }
+  const entry = auditQuotaMap.get(key) || { timestamps: [] };
+  const cutoff = Date.now() - AUDIT_QUOTA_WINDOW_MS;
+  const valid = entry.timestamps.filter((t) => t > cutoff);
+  valid.push(Date.now());
+  auditQuotaMap.set(key, { timestamps: valid });
+  return {
+    allowed: true,
+    limit: AUDIT_QUOTA_MAX,
+    used: valid.length,
+    remaining: Math.max(0, AUDIT_QUOTA_MAX - valid.length),
+    resetAt: valid[0] + AUDIT_QUOTA_WINDOW_MS,
+    maxChars: AUDIT_MAX_CHARS,
+  };
+}
+
 function resolveRequestHostname(req: express.Request): string {
   const rawHost =
     (typeof req.headers["x-forwarded-host"] === "string" && req.headers["x-forwarded-host"]) ||
@@ -886,6 +943,16 @@ async function startServer() {
 
   // --- PROTECTED APPLICATION API ROUTES ---
 
+  app.get("/api/audit/quota", requireAuth, (req, res) => {
+    const deviceId = String(res.locals.authDeviceId || "default-device");
+    const quotaKey = `${getClientKey(req)}:${deviceId}`;
+    const quota = getAuditQuotaStatus(quotaKey);
+    res.json({
+      configured: Boolean(getGeminiClient()),
+      ...quota,
+    });
+  });
+
   app.post("/api/audit", requireAuth, async (req, res) => {
     const body = req.body as AuditRequestBody;
     const configText = (body?.configText || "").trim();
@@ -899,17 +966,36 @@ async function startServer() {
       return;
     }
 
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error:
-          "Clé API Gemini non configurée côté serveur. Vérifiez la configuration dans Settings > Secrets.",
+    if (configText.length > AUDIT_MAX_CHARS) {
+      res.status(400).json({
+        error: `Configuration trop volumineuse (${configText.length} caractères). Limite d'accès restreint : ${AUDIT_MAX_CHARS} caractères maximum.`,
       });
       return;
     }
 
-    const systemInstruction = `Tu es un auditeur cybersécurité et architecte systèmes & réseaux senior (niveau TSSR/Ingénieur NOC, référentiels ANSSI / CIS Benchmarks).
-Analyse la configuration fournie en français technique précis.
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          "Clé API Gemini serveur non configurée. Ajoutez GEMINI_API_KEY dans les Secrets serveur ou utilisez l'audit statique local gratuit.",
+      });
+      return;
+    }
+
+    const deviceId = String(res.locals.authDeviceId || "default-device");
+    const quotaKey = `${getClientKey(req)}:${deviceId}`;
+    const quota = consumeAuditQuota(quotaKey);
+    if (!quota.allowed) {
+      const retryMin = Math.max(1, Math.ceil((quota.resetAt - Date.now()) / 60000));
+      res.status(429).json({
+        error: `Quota d'accès IA restreint atteint (${quota.limit} audits/heure). Réessayez dans ${retryMin} min ou utilisez l'audit statique local gratuit.`,
+        quota,
+      });
+      return;
+    }
+
+    const systemInstruction = `Tu es exclusivement un auditeur cybersécurité et architecte systèmes & réseaux senior (niveau TSSR/Ingénieur NOC, référentiels ANSSI / CIS Benchmarks).
+Périmètre strict : n'analyse uniquement que des configurations réseau, pare-feu, switch, routeur ou scripts d'administration système. Refuse poliment toute requête hors-sujet en renvoyant un score de 0 et un constat Info.
 Critères obligatoires :
 1. Détecte l'équipement ou la plateforme exacte si "Auto-détection" est sélectionné.
 2. Évalue la conformité et la sécurité selon le niveau exigé (${auditStandard}), en attribuant un score réaliste sur 100.
@@ -931,6 +1017,7 @@ ${configText}
         contents: prompt,
         config: {
           systemInstruction,
+          maxOutputTokens: 4096,
           thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
           responseMimeType: "application/json",
           responseSchema: {
@@ -998,7 +1085,10 @@ ${configText}
       }
 
       const parsed = JSON.parse(rawText);
-      res.json(parsed);
+      res.json({
+        ...parsed,
+        quota,
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : "Erreur inconnue lors de l'audit.";
       let status = 500;
@@ -1058,6 +1148,7 @@ ${configText}
         middlewareMode: true,
         hmr: false,
         ws: false,
+        watch: null,
       },
       plugins: [
         {
