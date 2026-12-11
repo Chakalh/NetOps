@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   Calculator,
+  FileDown,
   Layers,
+  Loader2,
   Lock,
   Menu,
   Network,
@@ -13,24 +15,26 @@ import {
   X,
 } from "lucide-react";
 import {
+  AuditReport,
+  DiagnosticDevice,
   FirewallConfigState,
   ModuleId,
   ServerConfigState,
   SwitchingConfigState,
+  SymptomId,
   TcpReport,
   TcpTarget,
   VlsmSubnetRequest,
 } from "./types/netops";
 import {
-  buildScenarioTcpReports,
   DEFAULT_BASE_CIDR,
   DEFAULT_VLSM_SUBNETS,
+  EXAMPLE_SCENARIOS,
   INITIAL_FIREWALL_STATE,
   INITIAL_SERVER_STATE,
   INITIAL_SWITCHING_STATE,
+  NetOpsScenario,
   SAMPLE_TCP_TARGETS,
-  SME_SCENARIO_BASE_CIDR,
-  SME_SCENARIO_SUBNETS,
 } from "./data/presets";
 import { calculateVlsm } from "./utils/vlsm";
 import { Module1Vlsm } from "./components/Module1Vlsm";
@@ -43,6 +47,8 @@ import { SecurityModal } from "./components/SecurityModal";
 import { OfflineIndicator, PWAInstallButton } from "./components/PWAInstallButton";
 import { BiometricCredentialSummary } from "./utils/webauthn";
 import { AuthBackendMode, fetchAuthStatus } from "./utils/authClient";
+import { NodeOffsetMap, TopologyStyleMode } from "./utils/topologyBuilder";
+import { exportCompletePdf } from "./utils/pdfExport";
 
 const STORAGE_KEY = "netops_tssr_studio_v1";
 const AUTOLOCK_PREF_KEY = "netops_autolock_minutes";
@@ -201,6 +207,23 @@ export default function App() {
   });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [scenarioNotice, setScenarioNotice] = useState<string | null>(null);
+  const [scenarioModalOpen, setScenarioModalOpen] = useState<boolean>(false);
+  const [activeScenarioTitle, setActiveScenarioTitle] = useState<string | null>(null);
+  const [exportingPdf, setExportingPdf] = useState<boolean>(false);
+
+  const [topologyStyle, setTopologyStyle] = useState<TopologyStyleMode>(() => {
+    try {
+      const saved = localStorage.getItem("netops_topology_style");
+      if (saved === "packet-tracer" || saved === "noc") return saved;
+    } catch {
+      // ignore
+    }
+    return "noc";
+  });
+  const [topologyOffsets, setTopologyOffsets] = useState<NodeOffsetMap>({});
+  const [diagSymptom, setDiagSymptom] = useState<SymptomId>("no-internet-vlan");
+  const [diagDevice, setDiagDevice] = useState<DiagnosticDevice>("cisco-ios");
+  const [latestAuditReport, setLatestAuditReport] = useState<AuditReport | null>(null);
 
   const [baseCidr, setBaseCidr] = useState<string>(initial.baseCidr);
   const [vlsmRequests, setVlsmRequests] = useState<VlsmSubnetRequest[]>(initial.vlsmRequests);
@@ -216,6 +239,15 @@ export default function App() {
     () => calculateVlsm(baseCidr, vlsmRequests),
     [baseCidr, vlsmRequests]
   );
+
+  const handleTopologyStyleChange = (mode: TopologyStyleMode) => {
+    setTopologyStyle(mode);
+    try {
+      localStorage.setItem("netops_topology_style", mode);
+    } catch {
+      // ignore
+    }
+  };
 
   const refreshAuthStatus = useCallback(async (token: string | null) => {
     try {
@@ -358,49 +390,68 @@ export default function App() {
     return beforeLen - cleaned.length;
   };
 
-  const loadSmeMultiSiteScenario = () => {
-    const calculated = calculateVlsm(SME_SCENARIO_BASE_CIDR, SME_SCENARIO_SUBNETS);
+  const loadScenario = (scenario: NetOpsScenario) => {
+    const calculated = calculateVlsm(scenario.baseCidr, scenario.subnets);
     const importedVlans = calculated.subnets.map((s) => ({
-      id: `sme-sv-${s.id}`,
+      id: `${scenario.id}-sv-${s.id}`,
       vlanId: s.vlanId,
       name: s.name,
       gatewayCidr: `${s.gatewayIp}/${s.prefix}`,
     }));
     const mgmt = importedVlans.find((v) => v.vlanId === 99) || importedVlans[importedVlans.length - 1];
-    const srvVlan = importedVlans.find((v) => v.vlanId === 20) || importedVlans[0];
-    const { before, after } = buildScenarioTcpReports();
 
-    setBaseCidr(SME_SCENARIO_BASE_CIDR);
-    setVlsmRequests(SME_SCENARIO_SUBNETS);
+    setBaseCidr(scenario.baseCidr);
+    setVlsmRequests(scenario.subnets);
     setSwitching({
-      ...INITIAL_SWITCHING_STATE,
-      hostname: "SW-CORE-SIEGE01",
-      vlans: importedVlans,
-      managementVlan: mgmt.vlanId,
-      managementIpCidr: mgmt.gatewayCidr,
-      defaultGateway: calculated.subnets[0]?.gatewayIp || "10.20.0.1",
+      ...scenario.switching,
+      vlans: scenario.switching.vlans.length > 0 ? scenario.switching.vlans : importedVlans,
+      managementVlan: scenario.switching.managementVlan || mgmt?.vlanId || 99,
+      managementIpCidr: scenario.switching.managementIpCidr || mgmt?.gatewayCidr || "10.20.0.1/28",
+      defaultGateway: scenario.switching.defaultGateway || calculated.subnets[0]?.gatewayIp || "10.20.0.1",
     });
-    setFirewall({
-      ...INITIAL_FIREWALL_STATE,
-      hostname: "FW-PAR-SIEGE01",
-      enableIpsec: true,
-      ipsecName: "VPN-SIEGE-LYON",
-      ipsecLocalSubnet: "10.20.0.0/16",
-      ipsecRemoteSubnet: "10.21.0.0/16",
-    });
-    setServer({
-      ...INITIAL_SERVER_STATE,
-      hostname: "SRV-DC01-PAR",
-      ipCidr: srvVlan ? srvVlan.gatewayCidr.replace(/\.1\//, ".10/") : "10.20.2.10/27",
-      gateway: srvVlan ? srvVlan.gatewayCidr.split("/")[0] : "10.20.2.1",
-    });
-    setTcpTargets(SAMPLE_TCP_TARGETS);
-    setCriticalPortsStr("22, 53, 443");
-    setTcpReports([after, before]);
+    setFirewall(scenario.firewall);
+    setServer(scenario.server);
+    setTcpTargets(scenario.tcpTargets);
+    setCriticalPortsStr(scenario.criticalPortsStr);
+    setTcpReports(scenario.buildReports());
+    setDiagSymptom(scenario.diagSymptom);
+    setDiagDevice(scenario.diagDevice);
+    setTopologyOffsets({});
+    setActiveScenarioTitle(scenario.title);
+    setScenarioModalOpen(false);
     setScenarioNotice(
-      "Scénario PME Multi-Sites chargé dans les modules 1 à 4 (avec régression TCP critique sur le port 443 prête à comparer)."
+      `Scénario « ${scenario.title} » chargé dans les modules 1 à 4 (${calculated.subnets.length} VLANs, topologie & rapports TCP prêts).`
     );
-    setTimeout(() => setScenarioNotice(null), 5000);
+    setTimeout(() => setScenarioNotice(null), 5500);
+  };
+
+  const handleExportCompletePdf = async () => {
+    if (exportingPdf) return;
+    setExportingPdf(true);
+    try {
+      const filename = await exportCompletePdf({
+        scenarioTitle: activeScenarioTitle,
+        vlsmSummary,
+        switching,
+        firewall,
+        server,
+        topologyStyle,
+        nodeOffsets: topologyOffsets,
+        tcpTargets,
+        tcpReports,
+        criticalPortsStr,
+        diagSymptom,
+        diagDevice,
+        auditReport: latestAuditReport,
+      });
+      setScenarioNotice(`Fiche complète PDF téléchargée : ${filename}`);
+      setTimeout(() => setScenarioNotice(null), 5000);
+    } catch {
+      setScenarioNotice("Impossible de générer le PDF complet pour le moment.");
+      setTimeout(() => setScenarioNotice(null), 4000);
+    } finally {
+      setExportingPdf(false);
+    }
   };
 
   const currentNav = NAV_ITEMS.find((n) => n.id === activeModule) || NAV_ITEMS[0];
@@ -531,6 +582,20 @@ export default function App() {
             </div>
           </div>
 
+          <button
+            type="button"
+            onClick={handleExportCompletePdf}
+            disabled={exportingPdf}
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-50 text-cyan-300 border border-cyan-500/35 transition-colors whitespace-nowrap cursor-pointer"
+          >
+            {exportingPdf ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <FileDown className="w-3.5 h-3.5" />
+            )}
+            <span>{exportingPdf ? "Génération PDF…" : "Fiche complète (PDF)"}</span>
+          </button>
+
           <PWAInstallButton />
 
           <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-800/80">
@@ -583,12 +648,30 @@ export default function App() {
             </div>
             <button
               type="button"
-              onClick={loadSmeMultiSiteScenario}
+              onClick={handleExportCompletePdf}
+              disabled={exportingPdf}
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg text-xs font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-50 text-cyan-300 border border-cyan-500/30 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Télécharger la fiche complète de tous les modules avec schéma en PDF"
+            >
+              {exportingPdf ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <FileDown className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {exportingPdf ? "PDF…" : "Export PDF complet"}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setScenarioModalOpen(true)}
               className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span className="sm:hidden">Scénario PME</span>
-              <span className="hidden sm:inline">Charger un scénario d'exemple (PME Multi-Sites)</span>
+              <span className="sm:hidden">Scénarios ({EXAMPLE_SCENARIOS.length})</span>
+              <span className="hidden sm:inline">
+                Scénarios d&apos;exemple ({EXAMPLE_SCENARIOS.length})
+              </span>
             </button>
           </div>
         </header>
@@ -629,6 +712,10 @@ export default function App() {
               switching={switching}
               firewall={firewall}
               server={server}
+              styleMode={topologyStyle}
+              onStyleModeChange={handleTopologyStyleChange}
+              nodeOffsets={topologyOffsets}
+              onNodeOffsetsChange={setTopologyOffsets}
             />
           )}
 
@@ -645,14 +732,90 @@ export default function App() {
               onPurgeExpired={handlePurgeExpired}
               criticalPortsStr={criticalPortsStr}
               onCriticalPortsStrChange={setCriticalPortsStr}
+              symptom={diagSymptom}
+              onSymptomChange={setDiagSymptom}
+              device={diagDevice}
+              onDeviceChange={setDiagDevice}
             />
           )}
 
           {activeModule === "auditor" && (
-            <Module5Auditor authToken={authToken} onAuthExpired={lockSession} />
+            <Module5Auditor
+              authToken={authToken}
+              onAuthExpired={lockSession}
+              onReportChange={setLatestAuditReport}
+            />
           )}
         </main>
       </div>
+
+      {/* Scenario Picker Modal */}
+      {scenarioModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-3xl max-h-[88vh] overflow-y-auto rounded-2xl border border-slate-800 bg-[#0F172A] shadow-2xl">
+            <div className="px-6 py-4 border-b border-slate-800 bg-[#131C31] flex items-center justify-between sticky top-0 z-10">
+              <div className="flex items-center gap-2.5">
+                <Sparkles className="w-5 h-5 text-emerald-400" />
+                <div>
+                  <h2 className="font-display text-base font-semibold text-slate-100">
+                    Choisir un scénario d&apos;architecture TSSR
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Pré-remplit le plan VLSM, les équipements, la topologie et les diagnostics TCP
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setScenarioModalOpen(false)}
+                aria-label="Fermer"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3">
+              {EXAMPLE_SCENARIOS.map((sc) => {
+                const isSelected = activeScenarioTitle === sc.title;
+                return (
+                  <div
+                    key={sc.id}
+                    className={`rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
+                      isSelected
+                        ? "border-emerald-500/45 bg-emerald-500/10"
+                        : "border-slate-800 bg-[#080D1A] hover:border-slate-700"
+                    }`}
+                  >
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-slate-100">{sc.title}</span>
+                        <span className="text-[11px] font-mono text-cyan-300">{sc.tag}</span>
+                      </div>
+                      <p className="text-xs text-slate-400 leading-relaxed">{sc.description}</p>
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-500 tabular-nums">
+                        <span>Bloc : {sc.baseCidr}</span>
+                        <span>·</span>
+                        <span>{sc.subnets.length} VLANs</span>
+                        <span>·</span>
+                        <span>{sc.tcpTargets.length} cibles TCP</span>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => loadScenario(sc)}
+                      className="px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Charger ce scénario
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       <SecurityModal
         open={securityModalOpen}

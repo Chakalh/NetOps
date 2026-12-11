@@ -42,6 +42,10 @@ interface Module4DiagnosticsProps {
   onPurgeExpired: () => number;
   criticalPortsStr: string;
   onCriticalPortsStrChange: (val: string) => void;
+  symptom?: SymptomId;
+  onSymptomChange?: (val: SymptomId) => void;
+  device?: DiagnosticDevice;
+  onDeviceChange?: (val: DiagnosticDevice) => void;
 }
 
 type DiagTab = "osi" | "tcp-batch" | "compare";
@@ -58,12 +62,26 @@ export function Module4Diagnostics({
   onPurgeExpired,
   criticalPortsStr,
   onCriticalPortsStrChange,
+  symptom: controlledSymptom,
+  onSymptomChange,
+  device: controlledDevice,
+  onDeviceChange,
 }: Module4DiagnosticsProps) {
   const [subTab, setSubTab] = useState<DiagTab>("osi");
 
   // OSI Guided Diagnostic State
-  const [symptom, setSymptom] = useState<SymptomId>("no-internet-vlan");
-  const [device, setDevice] = useState<DiagnosticDevice>("cisco-ios");
+  const [internalSymptom, setInternalSymptom] = useState<SymptomId>("no-internet-vlan");
+  const [internalDevice, setInternalDevice] = useState<DiagnosticDevice>("cisco-ios");
+  const symptom = controlledSymptom ?? internalSymptom;
+  const device = controlledDevice ?? internalDevice;
+  const setSymptom = (val: SymptomId) => {
+    setInternalSymptom(val);
+    onSymptomChange?.(val);
+  };
+  const setDevice = (val: DiagnosticDevice) => {
+    setInternalDevice(val);
+    onDeviceChange?.(val);
+  };
   const [copiedCmdIdx, setCopiedCmdIdx] = useState<number | null>(null);
 
   // TCP Batch Tester State
@@ -72,9 +90,13 @@ export function Module4Diagnostics({
   const [scriptTab, setScriptTab] = useState<"bash" | "powershell">("bash");
   const [isRunning, setIsRunning] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
-  const [latestResults, setLatestResults] = useState<TcpReport | null>(
+  const [latestResultsState, setLatestResultsState] = useState<TcpReport | null>(
     reports[0] || null
   );
+  const latestResults =
+    latestResultsState && reports.some((r) => r.id === latestResultsState.id)
+      ? latestResultsState
+      : reports[0] || null;
 
   // Before / After Comparison State
   const [beforeId, setBeforeId] = useState<string>(reports[1]?.id || reports[0]?.id || "");
@@ -240,7 +262,7 @@ export function Module4Diagnostics({
         results: rows,
       };
 
-      setLatestResults(report);
+      setLatestResultsState(report);
       onSaveReport(report);
       if (!beforeId && reports[0]) {
         setBeforeId(reports[0].id);

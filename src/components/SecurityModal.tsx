@@ -384,6 +384,7 @@ export function SecurityModal({
                 onChange={(e) => onAutoLockMinutesChange(Number(e.target.value))}
                 className="px-3 py-2 rounded-lg bg-[#080D1A] border border-slate-700 text-xs text-slate-100"
               >
+                <option value={3}>3 minutes</option>
                 <option value={5}>5 minutes</option>
                 <option value={15}>15 minutes</option>
                 <option value={30}>30 minutes</option>

@@ -11,7 +11,11 @@ import {
   Upload,
 } from "lucide-react";
 import { AuditReport, AuditSeverity } from "../types/netops";
-import { VULNERABLE_CISCO_CONFIG } from "../data/presets";
+import {
+  VULNERABLE_CISCO_CONFIG,
+  VULNERABLE_FORTIGATE_CONFIG,
+  VULNERABLE_LINUX_CONFIG,
+} from "../data/presets";
 import { computeLineDiff, filterDiffRowsWithContext } from "../utils/diff";
 import { maskSensitiveData } from "../utils/secretMasker";
 import { isLocalSessionToken } from "../utils/authClient";
@@ -36,9 +40,10 @@ interface AuditQuotaInfo {
 interface Module5AuditorProps {
   authToken: string;
   onAuthExpired: () => void;
+  onReportChange?: (report: AuditReport | null) => void;
 }
 
-export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps) {
+export function Module5Auditor({ authToken, onAuthExpired, onReportChange }: Module5AuditorProps) {
   const [rawConfig, setRawConfig] = useState<string>("");
   const [equipmentType, setEquipmentType] = useState<string>("Auto-détection");
   const [auditStandard, setAuditStandard] = useState<string>("Bonnes pratiques ANSSI");
@@ -228,7 +233,9 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
       }
 
       setAuditedSourceText(payloadConfig);
-      setReport(data as AuditReport);
+      const nextReport = data as AuditReport;
+      setReport(nextReport);
+      onReportChange?.(nextReport);
     } catch (err) {
       setApiError(
         err instanceof Error
@@ -250,6 +257,7 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
     const localReport = runLocalStaticAudit(payloadConfig, equipmentType, auditStandard);
     setAuditedSourceText(payloadConfig);
     setReport(localReport);
+    onReportChange?.(localReport);
   };
 
   const diffResult = useMemo(() => {
@@ -305,7 +313,7 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
               <span>Configuration source à auditer</span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => {
@@ -313,9 +321,31 @@ export function Module5Auditor({ authToken, onAuthExpired }: Module5AuditorProps
                   setEquipmentType("Cisco IOS");
                   setApiError(null);
                 }}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 whitespace-nowrap shrink-0 cursor-pointer"
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Charger un running-config vulnérable d'exemple
+                Exemple Cisco
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRawConfig(VULNERABLE_FORTIGATE_CONFIG);
+                  setEquipmentType("FortiGate FortiOS");
+                  setApiError(null);
+                }}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Exemple FortiGate
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRawConfig(VULNERABLE_LINUX_CONFIG);
+                  setEquipmentType("Linux Bash / SSH / Netplan");
+                  setApiError(null);
+                }}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Exemple Linux SSH
               </button>
 
               <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 whitespace-nowrap shrink-0 cursor-pointer">
