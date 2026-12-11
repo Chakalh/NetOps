@@ -289,16 +289,43 @@ export function buildOsiDiagnostic(
   };
 }
 
+function sanitizeTcpScriptHost(rawHost: string): string {
+  const cleaned = rawHost.trim().replace(/[^a-zA-Z0-9._:-]/g, "");
+  return cleaned.slice(0, 253) || "127.0.0.1";
+}
+
+function sanitizeTcpScriptPort(rawPort: number): number {
+  const n = Math.trunc(Number(rawPort));
+  if (!Number.isFinite(n) || n < 1 || n > 65535) return 80;
+  return n;
+}
+
+function sanitizeBashField(rawText: string): string {
+  return rawText.replace(/[\r\n\0`$"\\|;&<>()']/g, " ").trim().slice(0, 120);
+}
+
+function sanitizePowerShellSingleQuoted(rawText: string): string {
+  return rawText.replace(/[\r\n\0]/g, " ").replace(/'/g, "''").trim().slice(0, 120);
+}
+
 export function generateBashTcpScript(
   targets: TcpTarget[],
   timeoutMs: number,
   criticalPorts: number[],
   retentionDays: number
 ): string {
-  const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
-  const critList = criticalPorts.join(" ");
+  const timeoutSec = Math.max(1, Math.min(30, Math.ceil((Number(timeoutMs) || 1200) / 1000)));
+  const critList = criticalPorts
+    .map((p) => Math.trunc(Number(p)))
+    .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)
+    .join(" ");
   const targetLines = targets
-    .map((t) => `  "${t.host}|${t.port}|${(t.description || "").replace(/"/g, "'")}"`)
+    .map((t) => {
+      const safeHost = sanitizeTcpScriptHost(t.host);
+      const safePort = sanitizeTcpScriptPort(t.port);
+      const safeDesc = sanitizeBashField(t.description || "");
+      return `  "${safeHost}|${safePort}|${safeDesc}"`;
+    })
     .join("\n");
 
   return `#!/usr/bin/env bash
@@ -307,7 +334,7 @@ export function generateBashTcpScript(
 set -u
 
 LOG_DIR="./netops_tcp_logs"
-RETENTION_DAYS=${Math.max(1, retentionDays)}
+RETENTION_DAYS=${Math.max(1, Math.min(3650, Math.trunc(Number(retentionDays) || 30)))}
 TIMEOUT_SEC=${timeoutSec}
 CRITICAL_PORTS=(${critList})
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
@@ -330,22 +357,27 @@ echo "=== NetOps TCP Batch Check (\${TIMESTAMP}) | Timeout: \${TIMEOUT_SEC}s ===
 
 for entry in "\${TARGETS[@]}"; do
   IFS="|" read -r HOST PORT DESC <<< "$entry"
+  if [[ ! "$HOST" =~ ^[a-zA-Z0-9._:-]+$ ]] || [[ ! "$PORT" =~ ^[0-9]+$ ]]; then
+    echo "[SKIP] Entrée invalide ignorée" | tee -a "$LOG_FILE"
+    continue
+  fi
+
   IS_CRIT=0
   for cp in "\${CRITICAL_PORTS[@]}"; do
     if [[ "$PORT" == "$cp" ]]; then IS_CRIT=1; fi
   done
 
-  if timeout "\${TIMEOUT_SEC}" bash -c "exec 3<>/dev/tcp/\${HOST}/\${PORT}" 2>/dev/null; then
+  if timeout "\${TIMEOUT_SEC}" bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "\${HOST}" "\${PORT}" 2>/dev/null; then
     exec 3>&- 2>/dev/null || true
     ((OPEN_COUNT++))
-    echo "[OPEN]   \${HOST}:\${PORT} (\${DESC})" | tee -a "$LOG_FILE"
+    printf '[OPEN]   %s:%s (%s)\n' "\${HOST}" "\${PORT}" "\${DESC}" | tee -a "$LOG_FILE"
   else
     ((CLOSED_COUNT++))
     if [[ "$IS_CRIT" -eq 1 ]]; then
       CRITICAL_FAILED=1
-      echo "[CRITIQUE-FERME] \${HOST}:\${PORT} (\${DESC})" | tee -a "$LOG_FILE"
+      printf '[CRITIQUE-FERME] %s:%s (%s)\n' "\${HOST}" "\${PORT}" "\${DESC}" | tee -a "$LOG_FILE"
     else
-      echo "[CLOSED] \${HOST}:\${PORT} (\${DESC})" | tee -a "$LOG_FILE"
+      printf '[CLOSED] %s:%s (%s)\n' "\${HOST}" "\${PORT}" "\${DESC}" | tee -a "$LOG_FILE"
     fi
   fi
 done
@@ -366,12 +398,17 @@ export function generatePowerShellTcpScript(
   criticalPorts: number[],
   retentionDays: number
 ): string {
-  const critList = criticalPorts.join(", ");
+  const critList = criticalPorts
+    .map((p) => Math.trunc(Number(p)))
+    .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)
+    .join(", ");
   const targetObjects = targets
-    .map(
-      (t) =>
-        `    @{ Host = "${t.host}"; Port = ${t.port}; Description = "${(t.description || "").replace(/"/g, "'")}" }`
-    )
+    .map((t) => {
+      const safeHost = sanitizePowerShellSingleQuoted(sanitizeTcpScriptHost(t.host));
+      const safePort = sanitizeTcpScriptPort(t.port);
+      const safeDesc = sanitizePowerShellSingleQuoted(t.description || "");
+      return `    @{ Host = '${safeHost}'; Port = ${safePort}; Description = '${safeDesc}' }`;
+    })
     .join(",\n");
 
   return `<#
@@ -381,8 +418,8 @@ export function generatePowerShellTcpScript(
 #>
 
 $LogDir = ".\\netops_tcp_logs"
-$RetentionDays = ${Math.max(1, retentionDays)}
-$TimeoutMs = ${timeoutMs}
+$RetentionDays = ${Math.max(1, Math.min(3650, Math.trunc(Number(retentionDays) || 30)))}
+$TimeoutMs = ${Math.max(200, Math.min(30000, Math.trunc(Number(timeoutMs) || 1200)))}
 $CriticalPorts = @(${critList})
 $Timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
 $LogFile = Join-Path $LogDir "rapport_tcp_$Timestamp.log"

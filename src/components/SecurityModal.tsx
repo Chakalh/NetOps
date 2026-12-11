@@ -39,6 +39,7 @@ interface SecurityModalProps {
   onAutoLockMinutesChange: (mins: number) => void;
   onLockNow: () => void;
   onResetUnlock: () => void;
+  onTokenRefreshed?: (token: string) => void;
 }
 
 export function SecurityModal({
@@ -55,6 +56,7 @@ export function SecurityModal({
   onAutoLockMinutesChange,
   onLockNow,
   onResetUnlock,
+  onTokenRefreshed,
 }: SecurityModalProps) {
   const [platformBioSupported, setPlatformBioSupported] = useState(false);
   const [webauthnSupported, setWebauthnSupported] = useState(false);
@@ -146,7 +148,10 @@ export function SecurityModal({
 
     setChangingPin(true);
     try {
-      await changeInstallationPin(currentPin, newPin, authToken, authMode);
+      const res = await changeInstallationPin(currentPin, newPin, authToken, authMode);
+      if (res.token) {
+        onTokenRefreshed?.(res.token);
+      }
       setCurrentPin("");
       setNewPin("");
       setConfirmPin("");
@@ -411,6 +416,7 @@ export function SecurityModal({
                   <input
                     type="password"
                     inputMode="numeric"
+                    autoComplete="current-password"
                     maxLength={8}
                     placeholder="PIN actuel"
                     value={currentPin}
@@ -420,6 +426,7 @@ export function SecurityModal({
                   <input
                     type="password"
                     inputMode="numeric"
+                    autoComplete="new-password"
                     maxLength={8}
                     placeholder="Nouveau PIN (4-8 chiffres)"
                     value={newPin}
@@ -429,6 +436,7 @@ export function SecurityModal({
                   <input
                     type="password"
                     inputMode="numeric"
+                    autoComplete="new-password"
                     maxLength={8}
                     placeholder="Confirmer nouveau PIN"
                     value={confirmPin}

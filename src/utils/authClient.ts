@@ -347,7 +347,7 @@ export async function changeInstallationPin(
   newPin: string,
   authToken: string,
   mode: AuthBackendMode
-): Promise<void> {
+): Promise<{ token?: string; expiresAt?: number }> {
   if (mode !== "local" && !isLocalSessionToken(authToken)) {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -369,24 +369,49 @@ export async function changeInstallationPin(
     if (data.vaultBlob) {
       saveVaultBlob(data.vaultBlob);
     }
-    return;
+    return {
+      token: typeof data.token === "string" ? data.token : undefined,
+      expiresAt: typeof data.expiresAt === "number" ? data.expiresAt : undefined,
+    };
   }
 
   const vault = readLocalVault();
   if (!vault) {
     throw new Error("Coffre local introuvable.");
   }
+  const now = Date.now();
+  if (vault.lockedUntil > now) {
+    const retryAfterSec = Math.ceil((vault.lockedUntil - now) / 1000);
+    throw new Error(`Trop de tentatives échouées. Réessayez dans ${retryAfterSec} secondes.`);
+  }
   const check = await hashPinPbkdf2(currentPin, vault.pinSalt);
   if (!constantTimeEqualHex(check.hash, vault.pinHash)) {
-    throw new Error("Code PIN actuel incorrect.");
+    const nextFailures = vault.failures + 1;
+    if (nextFailures >= MAX_FAILURES) {
+      writeLocalVault({
+        ...vault,
+        failures: 0,
+        lockedUntil: now + LOCKOUT_MS,
+      });
+      throw new Error("Code PIN actuel incorrect. Accès temporairement verrouillé pendant 60s.");
+    }
+    writeLocalVault({
+      ...vault,
+      failures: nextFailures,
+      lockedUntil: 0,
+    });
+    throw new Error(`Code PIN actuel incorrect (${MAX_FAILURES - nextFailures} essai(s) restant(s)).`);
   }
   const updated = await hashPinPbkdf2(newPin);
   writeLocalVault({
     ...vault,
     pinSalt: updated.salt,
     pinHash: updated.hash,
+    failures: 0,
+    lockedUntil: 0,
     updatedAt: new Date().toISOString(),
   });
+  return makeLocalSessionToken();
 }
 
 export async function resetInstallationAuth(

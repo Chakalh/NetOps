@@ -3,6 +3,7 @@ import {
   Activity,
   Calculator,
   FileDown,
+  GraduationCap,
   Layers,
   Loader2,
   Lock,
@@ -44,11 +45,15 @@ import { Module4Diagnostics } from "./components/Module4Diagnostics";
 import { Module5Auditor } from "./components/Module5Auditor";
 import { LockScreen, PreferredAuthMethod } from "./components/LockScreen";
 import { SecurityModal } from "./components/SecurityModal";
+import { ScenarioBrowserModal } from "./components/ScenarioBrowserModal";
+import { ScenarioLabPanel } from "./components/ScenarioLabPanel";
 import { OfflineIndicator, PWAInstallButton } from "./components/PWAInstallButton";
 import { BiometricCredentialSummary } from "./utils/webauthn";
 import { AuthBackendMode, fetchAuthStatus } from "./utils/authClient";
 import { NodeOffsetMap, TopologyStyleMode } from "./utils/topologyBuilder";
 import { exportCompletePdf } from "./utils/pdfExport";
+import { buildCorrectedConfiguration, evaluateScenarioHealth } from "./utils/scenarioValidator";
+import { LearningModeProvider, useLearningMode } from "./contexts/LearningModeContext";
 
 const STORAGE_KEY = "netops_tssr_studio_v1";
 const AUTOLOCK_PREF_KEY = "netops_autolock_minutes";
@@ -147,15 +152,16 @@ const NAV_ITEMS: Array<{
   },
   {
     id: "auditor",
-    label: "Auditeur IA & Diff",
-    shortLabel: "Audit IA",
-    sublabel: "Analyse & Patch Gemini",
+    label: "Auditeur Local & Diff",
+    shortLabel: "Audit",
+    sublabel: "Analyse & Patch ANSSI/CIS",
     icon: ShieldCheck,
   },
 ];
 
-export default function App() {
+function NetOpsApp() {
   const initial = useMemo(() => loadInitialState(), []);
+  const { learningModeEnabled, toggleLearningMode } = useLearningMode();
 
   // In-memory auth session state (never stored in localStorage/sessionStorage)
   const [authToken, setAuthToken] = useState<string | null>(null);
@@ -208,8 +214,9 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [scenarioNotice, setScenarioNotice] = useState<string | null>(null);
   const [scenarioModalOpen, setScenarioModalOpen] = useState<boolean>(false);
-  const [activeScenarioTitle, setActiveScenarioTitle] = useState<string | null>(null);
+  const [activeScenario, setActiveScenario] = useState<NetOpsScenario | null>(null);
   const [exportingPdf, setExportingPdf] = useState<boolean>(false);
+  const [auditorSeed, setAuditorSeed] = useState<{ id: number; text: string } | null>(null);
 
   const [topologyStyle, setTopologyStyle] = useState<TopologyStyleMode>(() => {
     try {
@@ -238,6 +245,11 @@ export default function App() {
   const vlsmSummary = useMemo(
     () => calculateVlsm(baseCidr, vlsmRequests),
     [baseCidr, vlsmRequests]
+  );
+
+  const liveHealthChecks = useMemo(
+    () => evaluateScenarioHealth(vlsmSummary, switching, firewall, server),
+    [vlsmSummary, switching, firewall, server]
   );
 
   const handleTopologyStyleChange = (mode: TopologyStyleMode) => {
@@ -417,12 +429,35 @@ export default function App() {
     setDiagSymptom(scenario.diagSymptom);
     setDiagDevice(scenario.diagDevice);
     setTopologyOffsets({});
-    setActiveScenarioTitle(scenario.title);
+    setActiveScenario(scenario);
     setScenarioModalOpen(false);
     setScenarioNotice(
-      `Scénario « ${scenario.title} » chargé dans les modules 1 à 4 (${calculated.subnets.length} VLANs, topologie & rapports TCP prêts).`
+      scenario.isFaulty
+        ? `Scénario erroné « ${scenario.title} » chargé : identifiez et corrigez les anomalies dans les modules 1 à 5.`
+        : `Scénario « ${scenario.title} » chargé dans les modules 1 à 4 (${calculated.subnets.length} VLANs, topologie & rapports TCP prêts).`
     );
-    setTimeout(() => setScenarioNotice(null), 5500);
+    setTimeout(() => setScenarioNotice(null), 6000);
+  };
+
+  const handleApplyAutoFix = () => {
+    const fixed = buildCorrectedConfiguration(
+      baseCidr,
+      vlsmRequests,
+      switching,
+      firewall,
+      server
+    );
+    setBaseCidr(fixed.baseCidr);
+    setSwitching(fixed.switching);
+    setFirewall(fixed.firewall);
+    setServer(fixed.server);
+    setScenarioNotice("Correctifs appliqués : toutes les vérifications d'architecture sont désormais conformes.");
+    setTimeout(() => setScenarioNotice(null), 5000);
+  };
+
+  const handleSendFaultyToAuditor = (configText: string) => {
+    setAuditorSeed({ id: Date.now(), text: configText });
+    setActiveModule("auditor");
   };
 
   const handleExportCompletePdf = async () => {
@@ -430,7 +465,7 @@ export default function App() {
     setExportingPdf(true);
     try {
       const filename = await exportCompletePdf({
-        scenarioTitle: activeScenarioTitle,
+        scenarioTitle: activeScenario?.title || null,
         vlsmSummary,
         switching,
         firewall,
@@ -584,6 +619,26 @@ export default function App() {
 
           <button
             type="button"
+            role="switch"
+            aria-checked={learningModeEnabled}
+            onClick={toggleLearningMode}
+            className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+              learningModeEnabled
+                ? "bg-emerald-500/15 hover:bg-emerald-500/20 text-emerald-300 border-emerald-500/35"
+                : "bg-slate-800/80 hover:bg-slate-800 text-slate-400 border-slate-700"
+            }`}
+          >
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <GraduationCap className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Mode apprentissage</span>
+            </span>
+            <span className="text-[11px] font-mono shrink-0">
+              {learningModeEnabled ? "ON" : "OFF"}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleExportCompletePdf}
             disabled={exportingPdf}
             className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-50 text-cyan-300 border border-cyan-500/35 transition-colors whitespace-nowrap cursor-pointer"
@@ -648,6 +703,27 @@ export default function App() {
             </div>
             <button
               type="button"
+              role="switch"
+              aria-checked={learningModeEnabled}
+              onClick={toggleLearningMode}
+              title={
+                learningModeEnabled
+                  ? "Désactiver le mode apprentissage"
+                  : "Activer le mode apprentissage"
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                learningModeEnabled
+                  ? "bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/35"
+                  : "bg-slate-800/80 hover:bg-slate-700 text-slate-400 border-slate-700"
+              }`}
+            >
+              <GraduationCap className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">
+                Apprentissage : {learningModeEnabled ? "ON" : "OFF"}
+              </span>
+            </button>
+            <button
+              type="button"
               onClick={handleExportCompletePdf}
               disabled={exportingPdf}
               className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg text-xs font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-50 text-cyan-300 border border-cyan-500/30 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -682,6 +758,14 @@ export default function App() {
               {scenarioNotice}
             </div>
           )}
+
+          <ScenarioLabPanel
+            activeScenario={activeScenario}
+            checks={liveHealthChecks}
+            onNavigateModule={setActiveModule}
+            onApplyAutoFix={handleApplyAutoFix}
+            onSendFaultyConfigToAuditor={handleSendFaultyToAuditor}
+          />
 
           {activeModule === "vlsm" && (
             <Module1Vlsm
@@ -744,78 +828,19 @@ export default function App() {
               authToken={authToken}
               onAuthExpired={lockSession}
               onReportChange={setLatestAuditReport}
+              externalConfigSeed={auditorSeed}
             />
           )}
         </main>
       </div>
 
-      {/* Scenario Picker Modal */}
-      {scenarioModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-3xl max-h-[88vh] overflow-y-auto rounded-2xl border border-slate-800 bg-[#0F172A] shadow-2xl">
-            <div className="px-6 py-4 border-b border-slate-800 bg-[#131C31] flex items-center justify-between sticky top-0 z-10">
-              <div className="flex items-center gap-2.5">
-                <Sparkles className="w-5 h-5 text-emerald-400" />
-                <div>
-                  <h2 className="font-display text-base font-semibold text-slate-100">
-                    Choisir un scénario d&apos;architecture TSSR
-                  </h2>
-                  <p className="text-xs text-slate-400">
-                    Pré-remplit le plan VLSM, les équipements, la topologie et les diagnostics TCP
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setScenarioModalOpen(false)}
-                aria-label="Fermer"
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-5 space-y-3">
-              {EXAMPLE_SCENARIOS.map((sc) => {
-                const isSelected = activeScenarioTitle === sc.title;
-                return (
-                  <div
-                    key={sc.id}
-                    className={`rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
-                      isSelected
-                        ? "border-emerald-500/45 bg-emerald-500/10"
-                        : "border-slate-800 bg-[#080D1A] hover:border-slate-700"
-                    }`}
-                  >
-                    <div className="space-y-1.5 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-semibold text-slate-100">{sc.title}</span>
-                        <span className="text-[11px] font-mono text-cyan-300">{sc.tag}</span>
-                      </div>
-                      <p className="text-xs text-slate-400 leading-relaxed">{sc.description}</p>
-                      <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-500 tabular-nums">
-                        <span>Bloc : {sc.baseCidr}</span>
-                        <span>·</span>
-                        <span>{sc.subnets.length} VLANs</span>
-                        <span>·</span>
-                        <span>{sc.tcpTargets.length} cibles TCP</span>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => loadScenario(sc)}
-                      className="px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      Charger ce scénario
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
+      <ScenarioBrowserModal
+        open={scenarioModalOpen}
+        onClose={() => setScenarioModalOpen(false)}
+        scenarios={EXAMPLE_SCENARIOS}
+        activeScenarioId={activeScenario?.id || null}
+        onSelectScenario={loadScenario}
+      />
 
       <SecurityModal
         open={securityModalOpen}
@@ -833,6 +858,7 @@ export default function App() {
         autoLockMinutes={autoLockMinutes}
         onAutoLockMinutesChange={handleAutoLockChange}
         onLockNow={lockSession}
+        onTokenRefreshed={(nextToken) => setAuthToken(nextToken)}
         onResetUnlock={() => {
           setAuthToken(null);
           setBiometricCreds([]);
@@ -874,5 +900,13 @@ export default function App() {
 
       <OfflineIndicator />
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <LearningModeProvider>
+      <NetOpsApp />
+    </LearningModeProvider>
   );
 }

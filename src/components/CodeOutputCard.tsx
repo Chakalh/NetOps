@@ -10,12 +10,22 @@ interface CodeOutputCardProps {
   altDownloadText?: string;
 }
 
+function sanitizeDownloadFilename(raw: string): string {
+  const leaf = (raw || "").split(/[/\\]/).pop() || "";
+  const cleaned = leaf
+    .replace(/\.{2,}/g, ".")
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .replace(/^\.+/, "");
+  return cleaned || "export-netops.txt";
+}
+
 export function triggerFileDownload(content: string, filename: string, mime = "text/plain;charset=utf-8") {
+  const safeFilename = sanitizeDownloadFilename(filename);
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = filename;
+  a.download = safeFilename;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);

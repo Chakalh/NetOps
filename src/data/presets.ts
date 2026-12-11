@@ -1,6 +1,7 @@
 import {
   DiagnosticDevice,
   FirewallConfigState,
+  NetOpsScenario,
   ServerConfigState,
   SwitchingConfigState,
   SymptomId,
@@ -8,6 +9,9 @@ import {
   TcpTarget,
   VlsmSubnetRequest,
 } from "../types/netops";
+import { generateCatalogScenarios } from "./scenarioCatalog";
+
+export type { NetOpsScenario };
 
 export const DEFAULT_BASE_CIDR = "10.20.0.0/16";
 
@@ -232,23 +236,6 @@ export function buildScenarioTcpReports(): { before: TcpReport; after: TcpReport
   return { before, after };
 }
 
-export interface NetOpsScenario {
-  id: string;
-  title: string;
-  tag: string;
-  description: string;
-  baseCidr: string;
-  subnets: VlsmSubnetRequest[];
-  switching: SwitchingConfigState;
-  firewall: FirewallConfigState;
-  server: ServerConfigState;
-  tcpTargets: TcpTarget[];
-  criticalPortsStr: string;
-  diagSymptom: SymptomId;
-  diagDevice: DiagnosticDevice;
-  buildReports: () => TcpReport[];
-}
-
 function makeScenarioReports(
   prefix: string,
   beforeLabel: string,
@@ -298,11 +285,14 @@ function makeScenarioReports(
   return [after, before];
 }
 
-export const EXAMPLE_SCENARIOS: NetOpsScenario[] = [
+export const BASE_SCENARIOS: NetOpsScenario[] = [
   {
     id: "sme-multisite",
     title: "PME Multi-Sites (Siège + Tunnel Lyon)",
     tag: "Cisco IOS · FortiGate · AD",
+    category: "Entreprise & PME",
+    difficulty: "Intermédiaire",
+    isFaulty: false,
     description:
       "Architecture complète 7 VLANs en SVI/OSPF avec tunnel IPsec IKEv2 vers Lyon, contrôleur AD Windows et régression TCP 443 à diagnostiquer.",
     baseCidr: SME_SCENARIO_BASE_CIDR,
@@ -333,6 +323,9 @@ export const EXAMPLE_SCENARIOS: NetOpsScenario[] = [
     id: "campus-wifi-aruba",
     title: "Campus & Wi-Fi Isolé (Aruba-CX + pfSense)",
     tag: "ArubaOS-CX · pfSense · Linux",
+    category: "Campus & Éducation",
+    difficulty: "Intermédiaire",
+    isFaulty: false,
     description:
       "Campus multi-bâtiments avec VLAN Wi-Fi Invités isolé, bornes managées, vidéosurveillance IP dédiée et serveur Ubuntu Netplan/UFW.",
     baseCidr: "172.16.0.0/16",
@@ -512,6 +505,9 @@ export const EXAMPLE_SCENARIOS: NetOpsScenario[] = [
     id: "clinique-sante",
     title: "Clinique & Imagerie PACS (Zero-Trust Santé)",
     tag: "Cisco IOS · FortiGate · Windows AD",
+    category: "Santé & Critique",
+    difficulty: "Avancé",
+    isFaulty: false,
     description:
       "Réseau médical segmenté : isolement strict du biomédical/PACS, Port-Security max 1 MAC par prise, VLAN Téléconsultation en DMZ.",
     baseCidr: "10.50.0.0/16",
@@ -690,6 +686,9 @@ export const EXAMPLE_SCENARIOS: NetOpsScenario[] = [
     id: "agence-roas-mikrotik",
     title: "Succursale Compacte (MikroTik ROAS + IPsec)",
     tag: "MikroTik RouterOS · pfSense · Debian",
+    category: "Entreprise & PME",
+    difficulty: "Essentiel",
+    isFaulty: false,
     description:
       "Agence de 40 collaborateurs sur plage 192.168.40.0/22 en Router-on-a-Stick (ROAS) MikroTik reliée au siège par IPsec et serveur Debian nftables.",
     baseCidr: "192.168.40.0/22",
@@ -760,6 +759,32 @@ export const EXAMPLE_SCENARIOS: NetOpsScenario[] = [
       ipsecRemotePeer: "198.51.100.2",
       ipsecLocalSubnet: "192.168.40.0/22",
       ipsecRemoteSubnet: "10.20.0.0/16",
+      rules: [
+        {
+          id: "ar1",
+          name: "LAN_TO_WAN_INTERNET",
+          srcIntf: "igb1",
+          dstIntf: "igb0",
+          srcAddr: "NET_LAN",
+          dstAddr: "all",
+          service: "HTTP,HTTPS,DNS",
+          action: "ACCEPT",
+          nat: true,
+          log: true,
+        },
+        {
+          id: "ar2",
+          name: "BLOCK_DMZ_TO_LAN",
+          srcIntf: "igb2",
+          dstIntf: "igb1",
+          srcAddr: "NET_DMZ",
+          dstAddr: "NET_LAN",
+          service: "ALL",
+          action: "DENY",
+          nat: false,
+          log: true,
+        },
+      ],
     },
     server: {
       ...INITIAL_SERVER_STATE,
@@ -804,6 +829,9 @@ export const EXAMPLE_SCENARIOS: NetOpsScenario[] = [
     id: "datacenter-dmz-web",
     title: "Lab Datacenter & DMZ Web Multi-Tiers",
     tag: "Cisco OSPF · FortiGate VIP · Bastion",
+    category: "Datacenter & Cloud",
+    difficulty: "Avancé",
+    isFaulty: false,
     description:
       "Architecture 3-tiers avec DMZ Frontend HTTPS, VLAN Applications, VLAN Bases de données isolées, Stockage iSCSI et Bastion SSH.",
     baseCidr: "10.100.0.0/16",
@@ -830,6 +858,19 @@ export const EXAMPLE_SCENARIOS: NetOpsScenario[] = [
         { id: "dv3", vlanId: 70, name: "Database_SQL", gatewayCidr: "10.100.0.97/27" },
         { id: "dv4", vlanId: 80, name: "Storage_SAN", gatewayCidr: "10.100.0.129/27" },
         { id: "dv5", vlanId: 99, name: "OOB_Bastion", gatewayCidr: "10.100.0.145/28" },
+      ],
+      ports: [
+        {
+          id: "dp1",
+          interfaceRange: "GigabitEthernet0/1-2",
+          mode: "trunk",
+          vlanId: 60,
+          allowedVlans: "50,60,70,80,99",
+          nativeVlan: 99,
+          description: "UPLINK_DC_FIREWALL",
+          portSecurity: false,
+          maxMac: 4,
+        },
       ],
     },
     firewall: {
@@ -907,6 +948,11 @@ export const EXAMPLE_SCENARIOS: NetOpsScenario[] = [
         []
       ),
   },
+];
+
+export const EXAMPLE_SCENARIOS: NetOpsScenario[] = [
+  ...BASE_SCENARIOS,
+  ...generateCatalogScenarios(),
 ];
 
 export const VULNERABLE_CISCO_CONFIG = `version 15.2

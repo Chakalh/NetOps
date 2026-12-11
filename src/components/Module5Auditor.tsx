@@ -1,4 +1,4 @@
-import { ChangeEvent, DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, DragEvent, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -11,47 +11,37 @@ import {
   Upload,
 } from "lucide-react";
 import { AuditReport, AuditSeverity } from "../types/netops";
-import {
-  VULNERABLE_CISCO_CONFIG,
-  VULNERABLE_FORTIGATE_CONFIG,
-  VULNERABLE_LINUX_CONFIG,
-} from "../data/presets";
+import { AUDITOR_EXAMPLES } from "../data/auditExamples";
 import { computeLineDiff, filterDiffRowsWithContext } from "../utils/diff";
 import { maskSensitiveData } from "../utils/secretMasker";
-import { isLocalSessionToken } from "../utils/authClient";
 import { runLocalStaticAudit } from "../utils/localStaticAudit";
 import { triggerFileDownload } from "./CodeOutputCard";
+import { LearningSection } from "./LearningSection";
 
 type DiffViewMode = "split" | "unified" | "corrected";
 
-const QUOTA_TOKEN_STORAGE_KEY = "netops_audit_quota_token_v1";
-const DEFAULT_MAX_CHARS = 8000;
-
-interface AuditQuotaInfo {
-  configured: boolean;
-  limit: number;
-  used: number;
-  remaining: number;
-  resetAt: number;
-  maxChars: number;
-  quotaToken?: string;
-}
+const MAX_AUDIT_FILE_BYTES = 512 * 1024;
+const MAX_LOCAL_AUDIT_CHARS = 250_000;
 
 interface Module5AuditorProps {
-  authToken: string;
-  onAuthExpired: () => void;
+  authToken?: string;
+  onAuthExpired?: () => void;
   onReportChange?: (report: AuditReport | null) => void;
+  externalConfigSeed?: { id: number; text: string } | null;
 }
 
-export function Module5Auditor({ authToken, onAuthExpired, onReportChange }: Module5AuditorProps) {
+export function Module5Auditor({
+  onReportChange,
+  externalConfigSeed,
+}: Module5AuditorProps) {
   const [rawConfig, setRawConfig] = useState<string>("");
+  const [selectedExampleId, setSelectedExampleId] = useState<string>("");
   const [equipmentType, setEquipmentType] = useState<string>("Auto-détection");
   const [auditStandard, setAuditStandard] = useState<string>("Bonnes pratiques ANSSI");
   const [maskSecrets, setMaskSecrets] = useState<boolean>(true);
   const [maskPublicIps, setMaskPublicIps] = useState<boolean>(true);
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
-  const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [apiError, setApiError] = useState<string | null>(null);
   const [report, setReport] = useState<AuditReport | null>(null);
   const [auditedSourceText, setAuditedSourceText] = useState<string>("");
@@ -65,80 +55,31 @@ export function Module5Auditor({ authToken, onAuthExpired, onReportChange }: Mod
   const [copiedCorrected, setCopiedCorrected] = useState<boolean>(false);
   const [copiedDiffPatch, setCopiedDiffPatch] = useState<boolean>(false);
 
-  const [quotaInfo, setQuotaInfo] = useState<AuditQuotaInfo | null>(null);
-  const [quotaToken, setQuotaToken] = useState<string>(() => {
-    try {
-      return window.localStorage.getItem(QUOTA_TOKEN_STORAGE_KEY) || "";
-    } catch {
-      return "";
-    }
-  });
-
-  const quotaTokenRef = useRef<string>(quotaToken);
-  quotaTokenRef.current = quotaToken;
-
-  const persistQuotaToken = useCallback((token?: string) => {
-    if (!token) return;
-    quotaTokenRef.current = token;
-    setQuotaToken(token);
-    try {
-      window.localStorage.setItem(QUOTA_TOKEN_STORAGE_KEY, token);
-    } catch {
-      // ignore storage quota errors
-    }
-  }, []);
-
   const maskPreview = useMemo(() => {
     if (!maskSecrets || !rawConfig) return { maskedText: rawConfig, maskedCount: 0 };
     return maskSensitiveData(rawConfig, maskPublicIps);
   }, [rawConfig, maskSecrets, maskPublicIps]);
 
   const effectivePayload = maskSecrets ? maskPreview.maskedText : rawConfig;
-  const maxChars = quotaInfo?.maxChars ?? DEFAULT_MAX_CHARS;
-  const isOverCharLimit = effectivePayload.trim().length > maxChars;
-  const isLocalOffline = isLocalSessionToken(authToken);
-
-  const refreshQuota = useCallback(async () => {
-    if (!authToken || isLocalSessionToken(authToken)) {
-      setQuotaInfo(null);
-      return;
-    }
-
-    try {
-      const headers: Record<string, string> = {
-        Authorization: `Bearer ${authToken}`,
-      };
-      if (quotaTokenRef.current) {
-        headers["X-Audit-Quota"] = quotaTokenRef.current;
-      }
-
-      const response = await fetch("/api/audit/quota", { headers });
-      if (response.status === 401) {
-        onAuthExpired();
-        return;
-      }
-
-      const ct = response.headers.get("content-type") || "";
-      if (!response.ok || !ct.toLowerCase().includes("application/json")) {
-        return;
-      }
-
-      const data = (await response.json()) as AuditQuotaInfo;
-      setQuotaInfo(data);
-      if (data.quotaToken && data.quotaToken !== quotaTokenRef.current) {
-        persistQuotaToken(data.quotaToken);
-      }
-    } catch {
-      // Ignore transient network errors when checking quota
-    }
-  }, [authToken, onAuthExpired, persistQuotaToken]);
 
   useEffect(() => {
-    void refreshQuota();
-  }, [refreshQuota]);
+    if (externalConfigSeed?.text) {
+      setRawConfig(externalConfigSeed.text);
+      setEquipmentType("Auto-détection");
+      setApiError(null);
+    }
+  }, [externalConfigSeed]);
 
   const handleFileRead = async (file: File) => {
+    if (file.size > MAX_AUDIT_FILE_BYTES) {
+      setApiError("Fichier trop volumineux (limite d'import : 512 Ko maximum).");
+      return;
+    }
     const content = await file.text();
+    if (content.length > MAX_LOCAL_AUDIT_CHARS) {
+      setApiError("Contenu trop volumineux pour l'analyse locale (limite : 250 000 caractères).");
+      return;
+    }
     setRawConfig(content);
     setApiError(null);
   };
@@ -156,101 +97,14 @@ export function Module5Auditor({ authToken, onAuthExpired, onReportChange }: Mod
     if (file) await handleFileRead(file);
   };
 
-  const runAudit = async () => {
+  const runOfflineStaticAudit = () => {
     const payloadConfig = effectivePayload;
     if (!payloadConfig.trim()) {
       setApiError("Veuillez coller ou importer une configuration avant de lancer l'audit.");
       return;
     }
-
-    if (payloadConfig.trim().length > maxChars) {
-      setApiError(
-        `Configuration trop volumineuse (${payloadConfig.trim().length} caractères). Limite d'accès IA restreint : ${maxChars} caractères maximum.`
-      );
-      return;
-    }
-
-    setIsAnalyzing(true);
-    setApiError(null);
-
-    try {
-      if (isLocalOffline) {
-        throw new Error(
-          "L'audit IA Gemini nécessite le serveur backend actif (/api/audit). Utilisez l'audit statique local ci-dessous."
-        );
-      }
-
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${authToken}`,
-      };
-      if (quotaToken) {
-        headers["X-Audit-Quota"] = quotaToken;
-      }
-
-      const response = await fetch("/api/audit", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          configText: payloadConfig,
-          equipmentType,
-          auditStandard,
-          quotaToken: quotaToken || undefined,
-        }),
-      });
-
-      if (response.status === 401) {
-        onAuthExpired();
-        return;
-      }
-
-      const ct = response.headers.get("content-type") || "";
-      if (!ct.toLowerCase().includes("application/json")) {
-        throw new Error(
-          "Le service d'audit IA (/api/audit) est indisponible sur cet hébergement statique ou hors-ligne."
-        );
-      }
-
-      const data = await response.json();
-      if (data?.quota) {
-        const nextQuota: AuditQuotaInfo = {
-          configured: quotaInfo?.configured ?? true,
-          limit: data.quota.limit,
-          used: data.quota.used,
-          remaining: data.quota.remaining,
-          resetAt: data.quota.resetAt,
-          maxChars: data.quota.maxChars ?? maxChars,
-          quotaToken: data.quota.quotaToken,
-        };
-        setQuotaInfo(nextQuota);
-        if (nextQuota.quotaToken) {
-          persistQuotaToken(nextQuota.quotaToken);
-        }
-      }
-
-      if (!response.ok) {
-        throw new Error(data.error || `Erreur serveur (${response.status})`);
-      }
-
-      setAuditedSourceText(payloadConfig);
-      const nextReport = data as AuditReport;
-      setReport(nextReport);
-      onReportChange?.(nextReport);
-    } catch (err) {
-      setApiError(
-        err instanceof Error
-          ? err.message
-          : "Impossible de contacter le service d'audit Gemini."
-      );
-    } finally {
-      setIsAnalyzing(false);
-    }
-  };
-
-  const runOfflineStaticAudit = () => {
-    const payloadConfig = maskSecrets ? maskPreview.maskedText : rawConfig;
-    if (!payloadConfig.trim()) {
-      setApiError("Veuillez coller ou importer une configuration avant de lancer l'audit.");
+    if (payloadConfig.length > MAX_LOCAL_AUDIT_CHARS) {
+      setApiError("Configuration trop volumineuse pour l'analyse locale (limite : 250 000 caractères).");
       return;
     }
     setApiError(null);
@@ -300,7 +154,7 @@ export function Module5Auditor({ authToken, onAuthExpired, onReportChange }: Mod
         <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
         <div>
           <span className="font-semibold">Hygiène de confidentialité terrain :</span>{" "}
-          N'envoyez jamais de secrets de production non masqués (mots de passe réels, clés PSK IPsec, tokens ou IP publiques sensibles) depuis un poste non sécurisé. L'option de masquage local ci-dessous anonymise automatiquement ces jetons avant transmission à l'API Gemini.
+          N'exportez ou ne partagez jamais de secrets de production non masqués (mots de passe réels, clés PSK IPsec, tokens ou IP publiques sensibles). L'option de masquage local ci-dessous anonymise automatiquement ces jetons dans le rapport et le diff généré.
         </div>
       </div>
 
@@ -313,40 +167,34 @@ export function Module5Auditor({ authToken, onAuthExpired, onReportChange }: Mod
               <span>Configuration source à auditer</span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setRawConfig(VULNERABLE_CISCO_CONFIG);
-                  setEquipmentType("Cisco IOS");
-                  setApiError(null);
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={selectedExampleId}
+                onChange={(e) => {
+                  const chosen = AUDITOR_EXAMPLES.find((ex) => ex.id === e.target.value);
+                  setSelectedExampleId(e.target.value);
+                  if (chosen) {
+                    setRawConfig(chosen.config);
+                    setEquipmentType(chosen.equipmentType);
+                    setApiError(null);
+                  }
                 }}
-                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 whitespace-nowrap shrink-0 cursor-pointer"
+                aria-label="Charger un exemple de configuration"
+                className="max-w-[300px] px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 text-amber-200 border border-amber-500/35 focus:outline-none focus:border-amber-400 cursor-pointer"
               >
-                Exemple Cisco
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setRawConfig(VULNERABLE_FORTIGATE_CONFIG);
-                  setEquipmentType("FortiGate FortiOS");
-                  setApiError(null);
-                }}
-                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Exemple FortiGate
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setRawConfig(VULNERABLE_LINUX_CONFIG);
-                  setEquipmentType("Linux Bash / SSH / Netplan");
-                  setApiError(null);
-                }}
-                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Exemple Linux SSH
-              </button>
+                <option value="" className="bg-[#0F172A] text-slate-300">
+                  Charger un exemple ({AUDITOR_EXAMPLES.length} modèles)…
+                </option>
+                {AUDITOR_EXAMPLES.map((ex) => (
+                  <option
+                    key={ex.id}
+                    value={ex.id}
+                    className="bg-[#0F172A] text-slate-100"
+                  >
+                    [{ex.statusLabel}] {ex.label}
+                  </option>
+                ))}
+              </select>
 
               <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 whitespace-nowrap shrink-0 cursor-pointer">
                 <Upload className="w-3.5 h-3.5 text-cyan-400" />
@@ -360,6 +208,28 @@ export function Module5Auditor({ authToken, onAuthExpired, onReportChange }: Mod
               </label>
             </div>
           </div>
+
+          {selectedExampleId && (() => {
+            const ex = AUDITOR_EXAMPLES.find((item) => item.id === selectedExampleId);
+            if (!ex) return null;
+            return (
+              <div className="px-4 py-2 border-b border-slate-800 bg-[#0B1222] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-slate-300">
+                  <span
+                    className={
+                      ex.statusLabel === "Référence ANSSI"
+                        ? "text-emerald-400 font-semibold"
+                        : "text-amber-300 font-semibold"
+                    }
+                  >
+                    {ex.statusLabel}
+                  </span>
+                  <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
+                  {ex.summary}
+                </span>
+              </div>
+            );
+          })()}
 
           <div
             onDragOver={(e) => {
@@ -383,18 +253,17 @@ export function Module5Auditor({ authToken, onAuthExpired, onReportChange }: Mod
 
           <div className="px-4 py-2 border-t border-slate-800 bg-[#0B1222] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
             <span className="text-slate-400">
-              Périmètre IA : audit réseau, pare-feu &amp; scripts système uniquement
+              Périmètre : audit statique local réseau, pare-feu &amp; scripts système
             </span>
-            <span className={isOverCharLimit ? "text-rose-400 font-semibold" : "text-slate-300"}>
-              {effectivePayload.trim().length.toLocaleString("fr-FR")} /{" "}
-              {maxChars.toLocaleString("fr-FR")} caractères (limite IA)
+            <span className="text-slate-300">
+              {effectivePayload.trim().length.toLocaleString("fr-FR")} caractères
             </span>
           </div>
         </div>
 
         {/* Audit Controls */}
         <div className="xl:col-span-4 rounded-xl border border-slate-800 bg-[#0F172A] p-5 space-y-4">
-          <h3 className="text-sm font-semibold text-slate-100">Paramètres de l'audit IA</h3>
+          <h3 className="text-sm font-semibold text-slate-100">Paramètres de l'audit local</h3>
 
           <div className="space-y-3">
             <div>
@@ -441,7 +310,7 @@ export function Module5Auditor({ authToken, onAuthExpired, onReportChange }: Mod
                   className="mt-0.5"
                 />
                 <span>
-                  Masquer automatiquement les mots de passe, clés PSK et communautés SNMP avant envoi
+                  Masquer automatiquement les mots de passe, clés PSK et communautés SNMP dans l'audit
                 </span>
               </label>
 
@@ -465,91 +334,31 @@ export function Module5Auditor({ authToken, onAuthExpired, onReportChange }: Mod
             </div>
           </div>
 
-          {/* Shared Restricted Gemini Access Info */}
-          <div className="rounded-lg border border-slate-800 bg-[#080D1A] px-3 py-2.5 text-[11px] space-y-1">
-            {isLocalOffline ? (
-              <p className="text-amber-300">
-                Mode hors-ligne : l&apos;IA Gemini nécessite le serveur actif ; utilisez l&apos;audit statique local ci-dessous.
-              </p>
-            ) : quotaInfo && !quotaInfo.configured ? (
-              <p className="text-amber-300">
-                Clé serveur <span className="font-mono">GEMINI_API_KEY</span> non configurée : ajoutez-la une seule fois dans les Secrets serveur ou les variables d&apos;environnement Vercel pour activer l&apos;accès IA partagé (ou utilisez l&apos;audit statique local ci-dessous).
-              </p>
-            ) : quotaInfo ? (
-              <div className="flex items-center justify-between gap-2 font-mono tabular-nums">
-                <span className="text-slate-300">Accès IA partagé restreint</span>
-                <span
-                  className={
-                    quotaInfo.remaining > 0 ? "text-cyan-300 font-semibold" : "text-rose-400 font-semibold"
-                  }
-                >
-                  {quotaInfo.remaining}/{quotaInfo.limit} audit(s)/h
-                </span>
-              </div>
-            ) : (
-              <p className="text-slate-400">
-                Accès IA partagé restreint : max {maxChars.toLocaleString("fr-FR")} car. / audit.
-              </p>
-            )}
+          <div className="rounded-lg border border-slate-800 bg-[#080D1A] px-3 py-2.5 text-[11px] text-slate-300">
+            Exécution 100 % locale (ANSSI / CIS) : aucune donnée transmise vers un service externe, fonctionne hors-ligne et sans quota.
           </div>
 
-          <div className="space-y-2">
-            <button
-              type="button"
-              onClick={runAudit}
-              disabled={
-                isAnalyzing ||
-                !rawConfig.trim() ||
-                isLocalOffline ||
-                isOverCharLimit ||
-                (quotaInfo !== null && (!quotaInfo.configured || quotaInfo.remaining <= 0))
-              }
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 transition-colors cursor-pointer"
-            >
-              <ShieldCheck className="w-4 h-4" />
-              <span>{isAnalyzing ? "Audit Gemini en cours…" : "Lancer l'audit IA Gemini"}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={runOfflineStaticAudit}
-              disabled={isAnalyzing || !rawConfig.trim()}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
-            >
-              <FileCode2 className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Audit statique local (ANSSI/CIS, sans clé API)</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={runOfflineStaticAudit}
+            disabled={!rawConfig.trim()}
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 transition-colors cursor-pointer"
+          >
+            <ShieldCheck className="w-4 h-4" />
+            <span>Audit statique local (ANSSI/CIS)</span>
+          </button>
 
           {apiError && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300 space-y-2">
-              <div className="flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{apiError}</span>
-              </div>
-              <button
-                type="button"
-                onClick={runOfflineStaticAudit}
-                className="w-full px-3 py-1.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-semibold cursor-pointer"
-              >
-                Utiliser l'audit statique local gratuit (hors-ligne)
-              </button>
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{apiError}</span>
             </div>
           )}
         </div>
       </div>
 
-      {/* Audit Loading Skeleton */}
-      {isAnalyzing && (
-        <div className="rounded-xl border border-slate-800 bg-[#0F172A] p-6 space-y-3 animate-pulse">
-          <div className="h-5 w-1/3 bg-slate-800 rounded" />
-          <div className="h-4 w-2/3 bg-slate-800 rounded" />
-          <div className="h-24 w-full bg-slate-800/70 rounded" />
-        </div>
-      )}
-
       {/* Structured Report & Diff */}
-      {!isAnalyzing && report && diffResult && (
+      {report && diffResult && (
         <div className="space-y-6">
           {/* Score & Summary */}
           <div className="rounded-xl border border-slate-800 bg-[#0F172A] p-5 flex flex-col md:flex-row md:items-center justify-between gap-6">
@@ -903,6 +712,8 @@ export function Module5Auditor({ authToken, onAuthExpired, onReportChange }: Mod
           </div>
         </div>
       )}
+
+      <LearningSection moduleId="auditor" />
     </div>
   );
 }

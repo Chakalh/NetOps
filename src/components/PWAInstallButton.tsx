@@ -45,7 +45,7 @@ function getSafeDeployedUrl(): string {
 }
 
 function sanitizeShellUrl(rawUrl: string): string {
-  return rawUrl.replace(/[^a-zA-Z0-9:/._\-?=&%]/g, "");
+  return rawUrl.replace(/[^a-zA-Z0-9:./-]/g, "");
 }
 
 function downloadTextArtifact(filename: string, content: string, mimeType = "text/plain;charset=utf-8") {

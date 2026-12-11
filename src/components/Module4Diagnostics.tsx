@@ -29,6 +29,7 @@ import {
 import { isLocalSessionToken } from "../utils/authClient";
 import { SAMPLE_TCP_TARGETS } from "../data/presets";
 import { CodeOutputCard, triggerFileDownload } from "./CodeOutputCard";
+import { LearningSection } from "./LearningSection";
 
 interface Module4DiagnosticsProps {
   authToken: string;
@@ -49,6 +50,16 @@ interface Module4DiagnosticsProps {
 }
 
 type DiagTab = "osi" | "tcp-batch" | "compare";
+
+const MAX_TARGETS_IMPORT_BYTES = 512 * 1024;
+const MAX_TARGETS_COUNT = 64;
+const SAFE_HOST_REGEX = /^[a-zA-Z0-9._:-]{1,253}$/;
+
+function sanitizeCsvCell(value: string): string {
+  const singleLine = value.replace(/[\r\n\0]+/g, " ");
+  const escaped = singleLine.replace(/"/g, '""');
+  return /^[=+\-@\t]/.test(singleLine.trimStart()) ? `"'${escaped}"` : `"${escaped}"`;
+}
 
 export function Module4Diagnostics({
   authToken,
@@ -143,17 +154,24 @@ export function Module4Diagnostics({
   };
 
   const addTarget = () => {
+    const trimmedHost = newHost.trim();
     const portNum = Number(newPort);
-    if (!newHost.trim() || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    if (!SAFE_HOST_REGEX.test(trimmedHost) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      setRunError("Cible invalide : vérifiez le nom d'hôte/IP (caractères autorisés : a-z, 0-9, ., _, :, -) et le port (1–65535).");
       return;
     }
+    if (targets.length >= MAX_TARGETS_COUNT) {
+      setRunError(`Limite atteinte : ${MAX_TARGETS_COUNT} cibles maximum.`);
+      return;
+    }
+    setRunError(null);
     onTargetsChange([
       ...targets,
       {
         id: `t-${Date.now()}`,
-        host: newHost.trim(),
+        host: trimmedHost,
         port: portNum,
-        description: newDesc.trim() || "Service cible",
+        description: newDesc.replace(/[\r\n\0]+/g, " ").trim().slice(0, 120) || "Service cible",
       },
     ]);
     setNewHost("");
@@ -163,37 +181,64 @@ export function Module4Diagnostics({
   const handleImportTargetsFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_TARGETS_IMPORT_BYTES) {
+      setRunError("Fichier d'import trop volumineux (limite : 512 Ko maximum).");
+      e.target.value = "";
+      return;
+    }
     const text = await file.text();
     try {
       if (file.name.endsWith(".json")) {
         const parsed = JSON.parse(text);
         const list = Array.isArray(parsed) ? parsed : parsed.results || parsed.targets || [];
         const imported: TcpTarget[] = list
-          .filter((x: { host?: string; port?: number }) => x.host && x.port)
+          .filter((x: { host?: unknown; port?: unknown }) => {
+            const h = typeof x.host === "string" ? x.host.trim() : "";
+            const p = Number(x.port);
+            return SAFE_HOST_REGEX.test(h) && Number.isInteger(p) && p >= 1 && p <= 65535;
+          })
+          .slice(0, MAX_TARGETS_COUNT)
           .map((x: { host: string; port: number; description?: string }, i: number) => ({
             id: `imp-${Date.now()}-${i}`,
             host: String(x.host).trim(),
             port: Number(x.port),
-            description: String(x.description || ""),
+            description: String(x.description || "").replace(/[\r\n\0]+/g, " ").trim().slice(0, 120),
           }));
-        if (imported.length > 0) onTargetsChange(imported);
+        if (imported.length > 0) {
+          setRunError(null);
+          onTargetsChange(imported);
+        } else {
+          setRunError("Aucune cible valide trouvée dans le fichier JSON.");
+        }
       } else {
         // CSV: host,port,description (or ;)
         const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
         const imported: TcpTarget[] = [];
         lines.forEach((line, i) => {
+          if (imported.length >= MAX_TARGETS_COUNT) return;
           const cols = line.split(/[;,]/).map((c) => c.trim().replace(/^"|"$/g, ""));
+          const hostVal = cols[0] || "";
           const portNum = Number(cols[1]);
-          if (cols[0] && Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535) {
+          if (
+            SAFE_HOST_REGEX.test(hostVal) &&
+            Number.isInteger(portNum) &&
+            portNum >= 1 &&
+            portNum <= 65535
+          ) {
             imported.push({
               id: `csv-${Date.now()}-${i}`,
-              host: cols[0],
+              host: hostVal,
               port: portNum,
-              description: cols[2] || "",
+              description: (cols[2] || "").replace(/[\r\n\0]+/g, " ").trim().slice(0, 120),
             });
           }
         });
-        if (imported.length > 0) onTargetsChange(imported);
+        if (imported.length > 0) {
+          setRunError(null);
+          onTargetsChange(imported);
+        } else {
+          setRunError("Aucune cible valide trouvée dans le fichier CSV.");
+        }
       }
     } catch {
       setRunError("Format de fichier cibles invalide (attendu CSV host,port,description ou JSON).");
@@ -287,7 +332,7 @@ export function Module4Diagnostics({
       const header = "Host;Port;Description;Statut;Latence_ms;Detail";
       const lines = report.results.map(
         (r) =>
-          `${r.host};${r.port};"${r.description.replace(/"/g, '""')}";${r.status};${r.latencyMs ?? ""};"${r.detail}"`
+          `${sanitizeCsvCell(r.host)};${r.port};${sanitizeCsvCell(r.description)};${sanitizeCsvCell(r.status)};${r.latencyMs ?? ""};${sanitizeCsvCell(r.detail)}`
       );
       triggerFileDownload(
         [header, ...lines].join("\n"),
@@ -932,6 +977,8 @@ export function Module4Diagnostics({
           )}
         </div>
       )}
+
+      <LearningSection moduleId="diagnostics" />
     </div>
   );
 }

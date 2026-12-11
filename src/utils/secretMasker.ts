@@ -74,9 +74,25 @@ export function maskSensitiveData(
         return `${prefix}"<SECRET_FORTIGATE_MASQUE>"`;
       },
     },
-    // PowerShell / Bash passwords / tokens
+    // PEM Private Keys
     {
-      regex: /((?:SafeModeAdministratorPassword|AccountPassword|ConvertTo-SecureString|PSK|API_KEY|TOKEN)\s*(?:=|\s)\s*)(["'][^"']+["']|\S+)/gi,
+      regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+      replacer: () => {
+        maskedCount++;
+        return "<CLE_PRIVEE_PEM_MASQUEE>";
+      },
+    },
+    // HTTP Bearer / Authorization headers
+    {
+      regex: /(Authorization\s*:\s*Bearer\s+)(?!<)([^\s"']+)/gi,
+      replacer: (_m, prefix) => {
+        maskedCount++;
+        return `${prefix}<JETON_BEARER_MASQUE>`;
+      },
+    },
+    // PowerShell / Bash passwords / tokens / generic secrets
+    {
+      regex: /((?:SafeModeAdministratorPassword|AccountPassword|ConvertTo-SecureString|PSK|API_KEY|CLIENT_SECRET|AUTH_SECRET|SECRET_KEY|PASSWORD|PASSWD|TOKEN)\s*(?:=|:|\s)\s*)(?!<)(["'][^"']+["']|\S+)/gi,
       replacer: (_m, prefix) => {
         maskedCount++;
         return `${prefix}"<SECRET_MASQUE>"`;

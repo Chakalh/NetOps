@@ -28,6 +28,7 @@ import {
   TopologyStyleMode,
 } from "../utils/topologyBuilder";
 import { triggerFileDownload } from "./CodeOutputCard";
+import { LearningSection } from "./LearningSection";
 
 interface Module3TopologyProps {
   vlsmSummary: VlsmSummary;
@@ -959,6 +960,8 @@ export function Module3Topology({
           )}
         </div>
       </div>
+
+      <LearningSection moduleId="topology" />
     </div>
   );
 }

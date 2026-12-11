@@ -232,3 +232,48 @@ export interface AuditReport {
   findings: AuditFinding[];
   correctedConfig: string;
 }
+
+export type ScenarioCategory =
+  | "Entreprise & PME"
+  | "Campus & Éducation"
+  | "Santé & Critique"
+  | "Industrie & IoT"
+  | "Datacenter & Cloud"
+  | "Collectivité & Commerce"
+  | "Dépannage & Pannes TSSR";
+
+export type ScenarioFaultKind =
+  | "vlsm-overflow"
+  | "missing-trunk-vlan"
+  | "server-gateway-mismatch"
+  | "weak-switch-security"
+  | "firewall-no-nat"
+  | "firewall-dmz-exposed"
+  | "native-vlan-one"
+  | "ipsec-overlap"
+  | "multi-fault";
+
+export interface NetOpsScenario {
+  id: string;
+  title: string;
+  tag: string;
+  category: ScenarioCategory;
+  difficulty: "Essentiel" | "Intermédiaire" | "Avancé";
+  description: string;
+  isFaulty: boolean;
+  faultKind?: ScenarioFaultKind;
+  faultSummary?: string;
+  faultHint?: string;
+  faultyAuditConfig?: string;
+  baseCidr: string;
+  subnets: VlsmSubnetRequest[];
+  switching: SwitchingConfigState;
+  firewall: FirewallConfigState;
+  server: ServerConfigState;
+  tcpTargets: TcpTarget[];
+  criticalPortsStr: string;
+  diagSymptom: SymptomId;
+  diagDevice: DiagnosticDevice;
+  buildReports: () => TcpReport[];
+}
+

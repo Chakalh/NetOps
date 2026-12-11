@@ -13,29 +13,88 @@ export interface GeneratedOutput {
   checklist: string[];
 }
 
+function sanitizeIdent(val: string, fallback = "netops"): string {
+  const cleaned = (val || "").replace(/[^a-zA-Z0-9._:/-]/g, "").slice(0, 64);
+  return cleaned || fallback;
+}
+
+function sanitizeFilenameBase(val: string, fallback = "netops"): string {
+  const cleaned = (val || "")
+    .replace(/[^a-zA-Z0-9_-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 48)
+    .toLowerCase();
+  return cleaned || fallback.toLowerCase();
+}
+
+function sanitizeInterfaceRange(val: string, fallback = "Gi0/1"): string {
+  const cleaned = (val || "")
+    .replace(/[\r\n\0`$"';|&<>()\\]/g, "")
+    .replace(/[^a-zA-Z0-9._:/,\s-]/g, "")
+    .trim()
+    .slice(0, 64);
+  return cleaned || fallback;
+}
+
+function sanitizeIpOrCidrToken(val: string, fallback = "192.168.1.1"): string {
+  const cleaned = (val || "").replace(/[^0-9a-fA-F.:/]/g, "").slice(0, 48);
+  return cleaned || fallback;
+}
+
+function sanitizeCliText(val: string, fallback = ""): string {
+  const cleaned = (val || "")
+    .replace(/[\r\n\0`$"';|&<>()\\^]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 96);
+  return cleaned || fallback;
+}
+
+function sanitizePsLiteral(val: string, fallback = ""): string {
+  const cleaned = (val || "")
+    .replace(/[\r\n\0`$"';|&<>()\\]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 96);
+  return cleaned || fallback;
+}
+
+function sanitizeInt(val: unknown, min: number, max: number, fallback: number): number {
+  const n = Math.trunc(Number(val));
+  if (!Number.isFinite(n) || n < min || n > max) return fallback;
+  return n;
+}
+
 function splitCidrHelper(cidr: string): { ip: string; prefix: number; mask: string; network: string; wildcard: string } {
-  const trimmed = cidr.trim();
+  const trimmed = sanitizeIpOrCidrToken(cidr.trim(), "192.168.1.1/24");
   const [ipPart, prefixPart] = trimmed.split("/");
-  const prefix = Number(prefixPart) || 24;
+  const prefix = Math.min(32, Math.max(1, Number(prefixPart) || 24));
   const parsed = parseCidr(trimmed);
   return {
-    ip: ipPart || "192.168.1.1",
+    ip: sanitizeIpOrCidrToken(ipPart || "192.168.1.1", "192.168.1.1"),
     prefix,
     mask: prefixToMask(prefix),
-    network: parsed ? parsed.networkAddress : ipPart || "192.168.1.0",
+    network: parsed ? parsed.networkAddress : sanitizeIpOrCidrToken(ipPart || "192.168.1.0", "192.168.1.0"),
     wildcard: prefixToWildcard(prefix),
   };
 }
 
 export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedOutput {
-  const mgmt = splitCidrHelper(state.managementIpCidr);
+  const safeHostname = sanitizeIdent(state.hostname, "SW-CORE");
+  const safeDomain = sanitizeIdent(state.domainName, "corp.local");
+  const safeMgmtVlan = sanitizeInt(state.managementVlan, 1, 4094, 99);
+  const safeMgmtCidr = sanitizeIpOrCidrToken(state.managementIpCidr, "10.20.99.1/24");
+  const safeUplink = sanitizeInterfaceRange(state.uplinkInterface, "Gi0/24");
+  const safeDefaultGw = sanitizeIpOrCidrToken(state.defaultGateway, "10.20.99.254");
+  const mgmt = splitCidrHelper(safeMgmtCidr);
 
   if (state.vendor === "cisco-ios") {
     const lines: string[] = [
       `! Configuration Cisco IOS générée par NetOps TSSR Studio`,
       `configure terminal`,
-      `hostname ${state.hostname}`,
-      `ip domain-name ${state.domainName}`,
+      `hostname ${safeHostname}`,
+      `ip domain-name ${safeDomain}`,
       `service password-encryption`,
       `no ip domain-lookup`,
       `!`,
@@ -52,7 +111,7 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     ];
 
     if (state.dhcpSnooping && state.vlans.length > 0) {
-      const vlanIds = state.vlans.map((v) => v.vlanId).join(",");
+      const vlanIds = state.vlans.map((v) => sanitizeInt(v.vlanId, 1, 4094, 1)).join(",");
       lines.push(`! Protection DHCP Snooping & Spanning-Tree`);
       lines.push(`ip dhcp snooping`);
       lines.push(`ip dhcp snooping vlan ${vlanIds}`);
@@ -66,13 +125,15 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     lines.push(`!`);
     lines.push(`! Création des VLANs`);
     for (const v of state.vlans) {
-      lines.push(`vlan ${v.vlanId}`);
-      lines.push(` name ${v.name.replace(/\s+/g, "_").toUpperCase()}`);
+      const vid = sanitizeInt(v.vlanId, 1, 4094, 10);
+      const vname = sanitizeIdent(v.name.replace(/\s+/g, "_").toUpperCase(), `VLAN_${vid}`);
+      lines.push(`vlan ${vid}`);
+      lines.push(` name ${vname}`);
     }
 
     lines.push(`!`);
     lines.push(`! Interface de Management`);
-    lines.push(`interface Vlan${state.managementVlan}`);
+    lines.push(`interface Vlan${safeMgmtVlan}`);
     lines.push(` description MANAGEMENT_SWITCH`);
     lines.push(` ip address ${mgmt.ip} ${mgmt.mask}`);
     lines.push(` no shutdown`);
@@ -82,23 +143,27 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
       lines.push(`! Routage Inter-VLAN (SVI Niveau 3)`);
       lines.push(`ip routing`);
       for (const v of state.vlans) {
-        if (v.vlanId === state.managementVlan) continue;
+        const vid = sanitizeInt(v.vlanId, 1, 4094, 10);
+        if (vid === safeMgmtVlan) continue;
         const g = splitCidrHelper(v.gatewayCidr);
-        lines.push(`interface Vlan${v.vlanId}`);
-        lines.push(` description GW_${v.name.replace(/\s+/g, "_")}`);
+        const vdesc = sanitizeIdent(v.name.replace(/\s+/g, "_"), `VLAN_${vid}`);
+        lines.push(`interface Vlan${vid}`);
+        lines.push(` description GW_${vdesc}`);
         lines.push(` ip address ${g.ip} ${g.mask}`);
         lines.push(` no shutdown`);
       }
     } else {
       lines.push(`!`);
-      lines.push(`! Sous-interfaces Router-on-a-Stick (${state.uplinkInterface})`);
-      lines.push(`interface ${state.uplinkInterface}`);
+      lines.push(`! Sous-interfaces Router-on-a-Stick (${safeUplink})`);
+      lines.push(`interface ${safeUplink}`);
       lines.push(` no shutdown`);
       for (const v of state.vlans) {
+        const vid = sanitizeInt(v.vlanId, 1, 4094, 10);
         const g = splitCidrHelper(v.gatewayCidr);
-        lines.push(`interface ${state.uplinkInterface}.${v.vlanId}`);
-        lines.push(` description ROAS_${v.name.replace(/\s+/g, "_")}`);
-        lines.push(` encapsulation dot1Q ${v.vlanId}`);
+        const vdesc = sanitizeIdent(v.name.replace(/\s+/g, "_"), `VLAN_${vid}`);
+        lines.push(`interface ${safeUplink}.${vid}`);
+        lines.push(` description ROAS_${vdesc}`);
+        lines.push(` encapsulation dot1Q ${vid}`);
         lines.push(` ip address ${g.ip} ${g.mask}`);
       }
     }
@@ -106,24 +171,30 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     lines.push(`!`);
     lines.push(`! Attribution des Ports`);
     for (const p of state.ports) {
-      const isRange = p.interfaceRange.includes("-") || p.interfaceRange.includes(",");
-      lines.push(isRange ? `interface range ${p.interfaceRange}` : `interface ${p.interfaceRange}`);
-      if (p.description) lines.push(` description ${p.description}`);
+      const safeRange = sanitizeInterfaceRange(p.interfaceRange, "Gi0/1");
+      const safeDesc = sanitizeCliText(p.description || "");
+      const isRange = safeRange.includes("-") || safeRange.includes(",");
+      lines.push(isRange ? `interface range ${safeRange}` : `interface ${safeRange}`);
+      if (safeDesc) lines.push(` description ${safeDesc}`);
       if (p.mode === "access") {
+        const pvid = sanitizeInt(p.vlanId, 1, 4094, 10);
+        const pmax = sanitizeInt(p.maxMac, 1, 1024, 2);
         lines.push(` switchport mode access`);
-        lines.push(` switchport access vlan ${p.vlanId}`);
+        lines.push(` switchport access vlan ${pvid}`);
         lines.push(` spanning-tree portfast`);
         if (p.portSecurity) {
           lines.push(` switchport port-security`);
-          lines.push(` switchport port-security maximum ${p.maxMac}`);
+          lines.push(` switchport port-security maximum ${pmax}`);
           lines.push(` switchport port-security violation restrict`);
           lines.push(` switchport port-security mac-address sticky`);
         }
       } else {
+        const natVlan = sanitizeInt(p.nativeVlan, 1, 4094, 1);
+        const allowed = sanitizeInterfaceRange(p.allowedVlans, "10,20,99");
         lines.push(` switchport trunk encapsulation dot1q`);
         lines.push(` switchport mode trunk`);
-        lines.push(` switchport trunk native vlan ${p.nativeVlan}`);
-        lines.push(` switchport trunk allowed vlan ${p.allowedVlans}`);
+        lines.push(` switchport trunk native vlan ${natVlan}`);
+        lines.push(` switchport trunk allowed vlan ${allowed}`);
         if (state.dhcpSnooping) {
           lines.push(` ip dhcp snooping trust`);
         }
@@ -134,7 +205,7 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     lines.push(`!`);
     lines.push(`! Routage`);
     if (state.routingProtocol === "static") {
-      lines.push(`ip route 0.0.0.0 0.0.0.0 ${state.defaultGateway}`);
+      lines.push(`ip route 0.0.0.0 0.0.0.0 ${safeDefaultGw}`);
     } else {
       lines.push(`router ospf 1`);
       lines.push(` router-id ${mgmt.ip}`);
@@ -161,7 +232,7 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     return {
       code: lines.join("\n"),
       extension: "cfg",
-      filename: `${state.hostname.toLowerCase()}-cisco-ios.cfg`,
+      filename: `${sanitizeFilenameBase(safeHostname, "sw-core")}-cisco-ios.cfg`,
       checklist: [
         "Vérifier la table des VLANs : show vlan brief",
         "Contrôler l'état des trunks et VLAN natif : show interfaces trunk",
@@ -176,8 +247,8 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     const lines: string[] = [
       `! Configuration HPE ArubaOS-CX générée par NetOps TSSR Studio`,
       `configure`,
-      `hostname ${state.hostname}`,
-      `domain-name ${state.domainName}`,
+      `hostname ${safeHostname}`,
+      `domain-name ${safeDomain}`,
       `user admin group administrators password plaintext <MOT_DE_PASSE_ADMIN>`,
       state.sshOnly ? `ssh server vrf default` : `! SSH recommandé`,
       state.disableHttp ? `no https-server vrf default` : `https-server vrf default`,
@@ -187,44 +258,52 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     ];
 
     for (const v of state.vlans) {
-      lines.push(`vlan ${v.vlanId}`);
-      lines.push(`    name ${v.name.replace(/\s+/g, "_")}`);
+      const vid = sanitizeInt(v.vlanId, 1, 4094, 10);
+      const vname = sanitizeIdent(v.name.replace(/\s+/g, "_"), `VLAN_${vid}`);
+      lines.push(`vlan ${vid}`);
+      lines.push(`    name ${vname}`);
     }
 
     lines.push(`!`);
-    lines.push(`interface vlan ${state.managementVlan}`);
+    lines.push(`interface vlan ${safeMgmtVlan}`);
     lines.push(`    description MANAGEMENT`);
-    lines.push(`    ip address ${state.managementIpCidr}`);
+    lines.push(`    ip address ${safeMgmtCidr}`);
     lines.push(`    no shutdown`);
 
     if (state.routingMode === "svi") {
       for (const v of state.vlans) {
-        if (v.vlanId === state.managementVlan) continue;
-        lines.push(`interface vlan ${v.vlanId}`);
-        lines.push(`    description GW_${v.name.replace(/\s+/g, "_")}`);
-        lines.push(`    ip address ${v.gatewayCidr}`);
+        const vid = sanitizeInt(v.vlanId, 1, 4094, 10);
+        if (vid === safeMgmtVlan) continue;
+        const vdesc = sanitizeIdent(v.name.replace(/\s+/g, "_"), `VLAN_${vid}`);
+        lines.push(`interface vlan ${vid}`);
+        lines.push(`    description GW_${vdesc}`);
+        lines.push(`    ip address ${sanitizeIpOrCidrToken(v.gatewayCidr, "10.0.0.1/24")}`);
         lines.push(`    no shutdown`);
       }
     }
 
     lines.push(`!`);
     for (const p of state.ports) {
-      lines.push(`interface ${p.interfaceRange}`);
-      if (p.description) lines.push(`    description ${p.description}`);
+      const safeRange = sanitizeInterfaceRange(p.interfaceRange, "1/1/1");
+      const safeDesc = sanitizeCliText(p.description || "");
+      lines.push(`interface ${safeRange}`);
+      if (safeDesc) lines.push(`    description ${safeDesc}`);
       lines.push(`    no routing`);
       if (p.mode === "access") {
-        lines.push(`    vlan access ${p.vlanId}`);
+        const pvid = sanitizeInt(p.vlanId, 1, 4094, 10);
+        const pmax = sanitizeInt(p.maxMac, 1, 1024, 2);
+        lines.push(`    vlan access ${pvid}`);
         if (state.bpduGuard) {
           lines.push(`    spanning-tree bpdu-guard`);
           lines.push(`    spanning-tree port-type admin-edge`);
         }
         if (p.portSecurity) {
           lines.push(`    port-access port-security`);
-          lines.push(`    port-access port-security client-limit ${p.maxMac}`);
+          lines.push(`    port-access port-security client-limit ${pmax}`);
         }
       } else {
-        lines.push(`    vlan trunk native ${p.nativeVlan}`);
-        lines.push(`    vlan trunk allowed ${p.allowedVlans}`);
+        lines.push(`    vlan trunk native ${sanitizeInt(p.nativeVlan, 1, 4094, 1)}`);
+        lines.push(`    vlan trunk allowed ${sanitizeInterfaceRange(p.allowedVlans, "10,20")}`);
         if (state.dhcpSnooping) lines.push(`    dhcpv4-snooping trust`);
       }
       lines.push(`    no shutdown`);
@@ -232,13 +311,13 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
 
     lines.push(`!`);
     if (state.routingProtocol === "static") {
-      lines.push(`ip route 0.0.0.0/0 ${state.defaultGateway}`);
+      lines.push(`ip route 0.0.0.0/0 ${safeDefaultGw}`);
     } else {
       lines.push(`router ospf 1`);
       lines.push(`    router-id ${mgmt.ip}`);
       lines.push(`    area 0.0.0.0`);
       for (const v of state.vlans) {
-        lines.push(`interface vlan ${v.vlanId}`);
+        lines.push(`interface vlan ${sanitizeInt(v.vlanId, 1, 4094, 10)}`);
         lines.push(`    ip ospf 1 area 0.0.0.0`);
       }
     }
@@ -248,7 +327,7 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     return {
       code: lines.join("\n"),
       extension: "cfg",
-      filename: `${state.hostname.toLowerCase()}-aruba-cx.cfg`,
+      filename: `${sanitizeFilenameBase(safeHostname, "sw-core")}-aruba-cx.cfg`,
       checklist: [
         "Contrôler les VLANs et ports associés : show vlan",
         "Vérifier les interfaces L3 / SVI : show ip interface brief",
@@ -261,7 +340,7 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
   // MikroTik RouterOS
   const lines: string[] = [
     `# Configuration MikroTik RouterOS v7 générée par NetOps TSSR Studio`,
-    `/system identity set name=${state.hostname}`,
+    `/system identity set name=${safeHostname}`,
     `/interface bridge add name=bridge-lan vlan-filtering=no`,
     ``,
     `# Durcissement services (SSH uniquement)`,
@@ -273,20 +352,25 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
   ];
 
   for (const v of state.vlans) {
-    const vName = `vlan${v.vlanId}-${v.name.toLowerCase().replace(/[^a-z0-9]/g, "")}`;
-    lines.push(`/interface vlan add interface=bridge-lan name=${vName} vlan-id=${v.vlanId}`);
-    lines.push(`/ip address add address=${v.gatewayCidr} interface=${vName}`);
+    const vid = sanitizeInt(v.vlanId, 1, 4094, 10);
+    const vName = `vlan${vid}-${v.name.toLowerCase().replace(/[^a-z0-9]/g, "")}`;
+    lines.push(`/interface vlan add interface=bridge-lan name=${vName} vlan-id=${vid}`);
+    lines.push(`/ip address add address=${sanitizeIpOrCidrToken(v.gatewayCidr, "10.0.0.1/24")} interface=${vName}`);
   }
 
   lines.push(``);
   lines.push(`# Ports Bridge & Tagging VLAN`);
   for (const p of state.ports) {
+    const safeRange = sanitizeIdent(p.interfaceRange, "ether1");
     if (p.mode === "access") {
-      lines.push(`/interface bridge port add bridge=bridge-lan interface=${p.interfaceRange} pvid=${p.vlanId} frame-types=admit-only-untagged-and-priority-tagged`);
-      lines.push(`/interface bridge vlan add bridge=bridge-lan tagged=bridge-lan untagged=${p.interfaceRange} vlan-ids=${p.vlanId}`);
+      const pvid = sanitizeInt(p.vlanId, 1, 4094, 10);
+      lines.push(`/interface bridge port add bridge=bridge-lan interface=${safeRange} pvid=${pvid} frame-types=admit-only-untagged-and-priority-tagged`);
+      lines.push(`/interface bridge vlan add bridge=bridge-lan tagged=bridge-lan untagged=${safeRange} vlan-ids=${pvid}`);
     } else {
-      lines.push(`/interface bridge port add bridge=bridge-lan interface=${p.interfaceRange} pvid=${p.nativeVlan}`);
-      lines.push(`/interface bridge vlan add bridge=bridge-lan tagged=bridge-lan,${p.interfaceRange} vlan-ids=${p.allowedVlans}`);
+      const natVlan = sanitizeInt(p.nativeVlan, 1, 4094, 1);
+      const allowed = sanitizeInterfaceRange(p.allowedVlans, "10,20");
+      lines.push(`/interface bridge port add bridge=bridge-lan interface=${safeRange} pvid=${natVlan}`);
+      lines.push(`/interface bridge vlan add bridge=bridge-lan tagged=bridge-lan,${safeRange} vlan-ids=${allowed}`);
     }
   }
 
@@ -294,7 +378,7 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
   lines.push(``);
   lines.push(`# Routage`);
   if (state.routingProtocol === "static") {
-    lines.push(`/ip route add dst-address=0.0.0.0/0 gateway=${state.defaultGateway}`);
+    lines.push(`/ip route add dst-address=0.0.0.0/0 gateway=${safeDefaultGw}`);
   } else {
     lines.push(`/routing ospf instance add name=ospf-core router-id=${mgmt.ip}`);
     lines.push(`/routing ospf area add instance=ospf-core name=backbone area-id=0.0.0.0`);
@@ -307,7 +391,7 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
   return {
     code: lines.join("\n"),
     extension: "rsc",
-    filename: `${state.hostname.toLowerCase()}-mikrotik.rsc`,
+    filename: `${sanitizeFilenameBase(safeHostname, "sw-core")}-mikrotik.rsc`,
     checklist: [
       "Vérifier le filtrage VLAN sur le bridge : /interface bridge vlan print",
       "Contrôler les adresses IP et interfaces VLAN : /ip address print",
@@ -318,6 +402,17 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
 }
 
 export function generateFirewallConfig(state: FirewallConfigState): GeneratedOutput {
+  const safeHostname = sanitizeIdent(state.hostname, "FW-EDGE");
+  const safeWanIntf = sanitizeIdent(state.wanInterface, "wan1");
+  const safeLanIntf = sanitizeIdent(state.lanInterface, "lan");
+  const safeDmzIntf = sanitizeIdent(state.dmzInterface, "dmz");
+  const safeWanGw = sanitizeIpOrCidrToken(state.wanGateway, "198.51.100.254");
+  const safeIpsecName = sanitizeIdent(state.ipsecName, "VPN-SITE2");
+  const safeIpsecPeer = sanitizeIpOrCidrToken(state.ipsecRemotePeer, "203.0.113.10");
+  const safeIpsecPsk = sanitizeCliText(state.ipsecPskPlaceholder || "<PSK_FORTE>", "<PSK_FORTE>");
+  const safeIpsecLocal = sanitizeIpOrCidrToken(state.ipsecLocalSubnet, "10.20.0.0/16");
+  const safeIpsecRemote = sanitizeIpOrCidrToken(state.ipsecRemoteSubnet, "10.30.0.0/16");
+
   const wan = splitCidrHelper(state.wanIpCidr);
   const lan = splitCidrHelper(state.lanIpCidr);
   const dmz = splitCidrHelper(state.dmzIpCidr);
@@ -326,24 +421,24 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
     const lines: string[] = [
       `# Configuration FortiGate FortiOS générée par NetOps TSSR Studio`,
       `config system global`,
-      `    set hostname "${state.hostname}"`,
+      `    set hostname "${safeHostname}"`,
       `    set admintimeout 10`,
       `end`,
       ``,
       `config system interface`,
-      `    edit "${state.wanInterface}"`,
+      `    edit "${safeWanIntf}"`,
       `        set alias "WAN"`,
       `        set mode static`,
       `        set ip ${wan.ip} ${wan.mask}`,
       `        set allowaccess ping`,
       `    next`,
-      `    edit "${state.lanInterface}"`,
+      `    edit "${safeLanIntf}"`,
       `        set alias "LAN"`,
       `        set mode static`,
       `        set ip ${lan.ip} ${lan.mask}`,
       `        set allowaccess ping https ssh`,
       `    next`,
-      `    edit "${state.dmzInterface}"`,
+      `    edit "${safeDmzIntf}"`,
       `        set alias "DMZ"`,
       `        set mode static`,
       `        set ip ${dmz.ip} ${dmz.mask}`,
@@ -353,8 +448,8 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
       ``,
       `config router static`,
       `    edit 1`,
-      `        set gateway ${state.wanGateway}`,
-      `        set device "${state.wanInterface}"`,
+      `        set gateway ${safeWanGw}`,
+      `        set device "${safeWanIntf}"`,
       `    next`,
       `end`,
       ``,
@@ -372,14 +467,15 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
     if (state.dnatRules.length > 0) {
       lines.push(`config firewall vip`);
       for (const vip of state.dnatRules) {
-        lines.push(`    edit "${vip.name}"`);
-        lines.push(`        set extip ${vip.externalIp}`);
-        lines.push(`        set mappedip "${vip.internalIp}"`);
-        lines.push(`        set extintf "${state.wanInterface}"`);
+        const vipProto = vip.protocol?.toLowerCase() === "udp" ? "udp" : "tcp";
+        lines.push(`    edit "${sanitizeCliText(vip.name, "VIP")}"`);
+        lines.push(`        set extip ${sanitizeIpOrCidrToken(vip.externalIp, wan.ip)}`);
+        lines.push(`        set mappedip "${sanitizeIpOrCidrToken(vip.internalIp, "10.20.2.10")}"`);
+        lines.push(`        set extintf "${safeWanIntf}"`);
         lines.push(`        set portforward enable`);
-        lines.push(`        set protocol ${vip.protocol.toLowerCase()}`);
-        lines.push(`        set extport ${vip.externalPort}`);
-        lines.push(`        set mappedport ${vip.internalPort}`);
+        lines.push(`        set protocol ${vipProto}`);
+        lines.push(`        set extport ${sanitizeInt(vip.externalPort, 1, 65535, 443)}`);
+        lines.push(`        set mappedport ${sanitizeInt(vip.internalPort, 1, 65535, 443)}`);
         lines.push(`    next`);
       }
       lines.push(`end\n`);
@@ -388,14 +484,14 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
     lines.push(`config firewall policy`);
     state.rules.forEach((r, idx) => {
       lines.push(`    edit ${idx + 1}`);
-      lines.push(`        set name "${r.name}"`);
-      lines.push(`        set srcintf "${r.srcIntf}"`);
-      lines.push(`        set dstintf "${r.dstIntf}"`);
-      lines.push(`        set srcaddr "${r.srcAddr}"`);
-      lines.push(`        set dstaddr "${r.dstAddr}"`);
+      lines.push(`        set name "${sanitizeCliText(r.name, `Rule_${idx + 1}`)}"`);
+      lines.push(`        set srcintf "${sanitizeIdent(r.srcIntf, "any")}"`);
+      lines.push(`        set dstintf "${sanitizeIdent(r.dstIntf, "any")}"`);
+      lines.push(`        set srcaddr "${sanitizeIdent(r.srcAddr, "all")}"`);
+      lines.push(`        set dstaddr "${sanitizeIdent(r.dstAddr, "all")}"`);
       lines.push(`        set action ${r.action === "ACCEPT" ? "accept" : "deny"}`);
       lines.push(`        set schedule "always"`);
-      lines.push(`        set service "${r.service}"`);
+      lines.push(`        set service "${sanitizeIdent(r.service, "ALL")}"`);
       if (r.nat) lines.push(`        set nat enable`);
       if (r.log) lines.push(`        set logtraffic all`);
       lines.push(`    next`);
@@ -403,25 +499,25 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
     lines.push(`end`);
 
     if (state.enableIpsec) {
-      const localSub = splitCidrHelper(state.ipsecLocalSubnet);
-      const remoteSub = splitCidrHelper(state.ipsecRemoteSubnet);
+      const localSub = splitCidrHelper(safeIpsecLocal);
+      const remoteSub = splitCidrHelper(safeIpsecRemote);
       lines.push(``);
-      lines.push(`# Tunnel VPN IPsec Site-à-Site (${state.ipsecName})`);
+      lines.push(`# Tunnel VPN IPsec Site-à-Site (${safeIpsecName})`);
       lines.push(`config vpn ipsec phase1-interface`);
-      lines.push(`    edit "${state.ipsecName}"`);
-      lines.push(`        set interface "${state.wanInterface}"`);
+      lines.push(`    edit "${safeIpsecName}"`);
+      lines.push(`        set interface "${safeWanIntf}"`);
       lines.push(`        set ike-version 2`);
       lines.push(`        set peertype any`);
       lines.push(`        set net-device disable`);
       lines.push(`        set proposal aes256-sha256`);
       lines.push(`        set dhgrp 14`);
-      lines.push(`        set remote-gw ${state.ipsecRemotePeer}`);
-      lines.push(`        set psksecret "${state.ipsecPskPlaceholder}"`);
+      lines.push(`        set remote-gw ${safeIpsecPeer}`);
+      lines.push(`        set psksecret "${safeIpsecPsk}"`);
       lines.push(`    next`);
       lines.push(`end`);
       lines.push(`config vpn ipsec phase2-interface`);
-      lines.push(`    edit "${state.ipsecName}-p2"`);
-      lines.push(`        set phase1name "${state.ipsecName}"`);
+      lines.push(`    edit "${safeIpsecName}-p2"`);
+      lines.push(`        set phase1name "${safeIpsecName}"`);
       lines.push(`        set proposal aes256-sha256`);
       lines.push(`        set dhgrp 14`);
       lines.push(`        set src-subnet ${localSub.network} ${localSub.mask}`);
@@ -433,7 +529,7 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
     return {
       code: lines.join("\n"),
       extension: "cfg",
-      filename: `${state.hostname.toLowerCase()}-fortios.cfg`,
+      filename: `${sanitizeFilenameBase(safeHostname, "fw-edge")}-fortios.cfg`,
       checklist: [
         "Vérifier l'état des interfaces et IP : get system interface physical",
         "Contrôler la table de routage et passerelle WAN : get router info routing-table all",
@@ -448,11 +544,11 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
   // pfSense / OPNsense CLI / XML-like pfctl & configuration blueprint
   const lines: string[] = [
     `# Configuration pfSense / OPNsense (Plan d'application & règles pfctl)`,
-    `# Hostname : ${state.hostname}`,
+    `# Hostname : ${safeHostname}`,
     `# Interfaces :`,
-    `#   WAN (${state.wanInterface}) : ${state.wanIpCidr} | Gateway : ${state.wanGateway}`,
-    `#   LAN (${state.lanInterface}) : ${state.lanIpCidr}`,
-    `#   DMZ (${state.dmzInterface}) : ${state.dmzIpCidr}`,
+    `#   WAN (${safeWanIntf}) : ${sanitizeIpOrCidrToken(state.wanIpCidr)} | Gateway : ${safeWanGw}`,
+    `#   LAN (${safeLanIntf}) : ${sanitizeIpOrCidrToken(state.lanIpCidr)}`,
+    `#   DMZ (${safeDmzIntf}) : ${sanitizeIpOrCidrToken(state.dmzIpCidr)}`,
     ``,
     `# Règles de filtrage pf (à importer dans Firewall > Rules)`,
   ];
@@ -460,8 +556,11 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
   state.rules.forEach((r) => {
     const pfAction = r.action === "ACCEPT" ? "pass in quick" : "block in quick";
     const logFlag = r.log ? "log" : "";
+    const srcIntf = sanitizeIdent(r.srcIntf, "lan");
+    const srcAddr = r.srcAddr === "all" ? "any" : sanitizeIdent(r.srcAddr, "any");
+    const dstAddr = r.dstAddr === "all" ? "any" : sanitizeIdent(r.dstAddr, "any");
     lines.push(
-      `${pfAction} ${logFlag} on ${r.srcIntf} inet from ${r.srcAddr === "all" ? "any" : r.srcAddr} to ${r.dstAddr === "all" ? "any" : r.dstAddr} label "${r.name}" # Service: ${r.service}`
+      `${pfAction} ${logFlag} on ${srcIntf} inet from ${srcAddr} to ${dstAddr} label "${sanitizeCliText(r.name, "rule")}" # Service: ${sanitizeCliText(r.service, "ALL")}`
     );
   });
 
@@ -469,8 +568,9 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
     lines.push(``);
     lines.push(`# Règles NAT Port Forward (DNAT)`);
     state.dnatRules.forEach((vip) => {
+      const vipProto = vip.protocol?.toLowerCase() === "udp" ? "udp" : "tcp";
       lines.push(
-        `rdr on ${state.wanInterface} proto ${vip.protocol.toLowerCase()} from any to ${vip.externalIp} port ${vip.externalPort} -> ${vip.internalIp} port ${vip.internalPort} # ${vip.name}`
+        `rdr on ${safeWanIntf} proto ${vipProto} from any to ${sanitizeIpOrCidrToken(vip.externalIp, wan.ip)} port ${sanitizeInt(vip.externalPort, 1, 65535, 443)} -> ${sanitizeIpOrCidrToken(vip.internalIp, "10.20.2.10")} port ${sanitizeInt(vip.internalPort, 1, 65535, 443)} # ${sanitizeCliText(vip.name, "VIP")}`
       );
     });
   }
@@ -479,17 +579,17 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
     lines.push(``);
     lines.push(`# Paramètres IPsec StrongSwan (/usr/local/etc/swanctl/swanctl.conf)`);
     lines.push(`connections {`);
-    lines.push(`  ${state.ipsecName} {`);
+    lines.push(`  ${safeIpsecName} {`);
     lines.push(`    version = 2`);
     lines.push(`    local_addrs = ${wan.ip}`);
-    lines.push(`    remote_addrs = ${state.ipsecRemotePeer}`);
+    lines.push(`    remote_addrs = ${safeIpsecPeer}`);
     lines.push(`    proposals = aes256-sha256-modp2048`);
     lines.push(`    local { auth = psk; id = ${wan.ip} }`);
-    lines.push(`    remote { auth = psk; id = ${state.ipsecRemotePeer} }`);
+    lines.push(`    remote { auth = psk; id = ${safeIpsecPeer} }`);
     lines.push(`    children {`);
     lines.push(`      net_tunnel {`);
-    lines.push(`        local_ts = ${state.ipsecLocalSubnet}`);
-    lines.push(`        remote_ts = ${state.ipsecRemoteSubnet}`);
+    lines.push(`        local_ts = ${safeIpsecLocal}`);
+    lines.push(`        remote_ts = ${safeIpsecRemote}`);
     lines.push(`        esp_proposals = aes256-sha256-modp2048`);
     lines.push(`      }`);
     lines.push(`    }`);
@@ -500,7 +600,7 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
   return {
     code: lines.join("\n"),
     extension: "conf",
-    filename: `${state.hostname.toLowerCase()}-pfsense.conf`,
+    filename: `${sanitizeFilenameBase(safeHostname, "fw-edge")}-pfsense.conf`,
     checklist: [
       "Vérifier l'état des interfaces et passerelles : Status > Gateways",
       "Contrôler l'ordre des règles de pare-feu (top-down match) : pfctl -sr",
@@ -514,10 +614,19 @@ export function generateServerConfig(
   state: ServerConfigState,
   vlansFromModule1: SwitchVlanEntry[]
 ): GeneratedOutput {
-  const ipInfo = splitCidrHelper(state.ipCidr);
+  const safeHostname = sanitizeIdent(state.hostname, "SRV-DC01");
+  const safeInterface = sanitizePsLiteral(state.interfaceName, "eth0");
+  const safeBashIntf = sanitizeIdent(state.interfaceName, "eth0");
+  const safeGateway = sanitizeIpOrCidrToken(state.gateway, "10.20.1.254");
+  const safeDomainFqdn = sanitizeIdent(state.domainFqdn, "corp.local");
+  const safeNetbios = sanitizeIdent(state.netbiosName, "CORP");
+  const safeSshPort = sanitizeInt(state.sshPort, 1, 65535, 22);
+  const safeIpCidr = sanitizeIpOrCidrToken(state.ipCidr, "10.20.1.10/24");
+
+  const ipInfo = splitCidrHelper(safeIpCidr);
   const dnsList = state.dnsServers
     .split(",")
-    .map((d) => d.trim())
+    .map((d) => sanitizeIpOrCidrToken(d.trim(), ""))
     .filter(Boolean);
 
   if (state.platform === "windows-ps") {
@@ -530,21 +639,21 @@ export function generateServerConfig(
       `$ErrorActionPreference = "Stop"`,
       ``,
       `# 1. Configuration IP statique & DNS`,
-      `$Adapter = Get-NetAdapter -Name "${state.interfaceName}"`,
-      `New-NetIPAddress -InterfaceIndex $Adapter.ifIndex -IPAddress "${ipInfo.ip}" -PrefixLength ${ipInfo.prefix} -DefaultGateway "${state.gateway}"`,
+      `$Adapter = Get-NetAdapter -Name "${safeInterface}"`,
+      `New-NetIPAddress -InterfaceIndex $Adapter.ifIndex -IPAddress "${ipInfo.ip}" -PrefixLength ${ipInfo.prefix} -DefaultGateway "${safeGateway}"`,
       `Set-DnsClientServerAddress -InterfaceIndex $Adapter.ifIndex -ServerAddresses @(${dnsQuoted || `"${ipInfo.ip}"`})`,
       ``,
       `# 2. Renommage du serveur (redémarrage requis avant AD DS)`,
-      `if ($env:COMPUTERNAME -ne "${state.hostname}") {`,
-      `    Rename-Computer -NewName "${state.hostname}" -Force`,
-      `    Write-Host "Serveur renommé en ${state.hostname}. Redémarrez avant la promotion AD DS." -ForegroundColor Yellow`,
+      `if ($env:COMPUTERNAME -ne "${safeHostname}") {`,
+      `    Rename-Computer -NewName "${safeHostname}" -Force`,
+      `    Write-Host "Serveur renommé en ${safeHostname}. Redémarrez avant la promotion AD DS." -ForegroundColor Yellow`,
       `}`,
       ``,
       `# 3. Installation et Promotion Active Directory (AD DS)`,
       `Install-WindowsFeature -Name AD-Domain-Services -IncludeManagementTools`,
       `Install-ADDSForest \``,
-      `    -DomainName "${state.domainFqdn}" \``,
-      `    -DomainNetbiosName "${state.netbiosName}" \``,
+      `    -DomainName "${safeDomainFqdn}" \``,
+      `    -DomainNetbiosName "${safeNetbios}" \``,
       `    -InstallDns:$true \``,
       `    -SafeModeAdministratorPassword (ConvertTo-SecureString "<MOT_DE_PASSE_DSRM>" -AsPlainText -Force) \``,
       `    -Force:$true`,
@@ -554,18 +663,22 @@ export function generateServerConfig(
     ];
 
     for (const ou of state.ous) {
+      const safeOu = sanitizePsLiteral(ou, "Users");
       lines.push(
-        `if (-not (Get-ADOrganizationalUnit -Filter "Name -eq '${ou}'" -ErrorAction SilentlyContinue)) {`
+        `if (-not (Get-ADOrganizationalUnit -Filter "Name -eq '${safeOu}'" -ErrorAction SilentlyContinue)) {`
       );
-      lines.push(`    New-ADOrganizationalUnit -Name "${ou}" -Path $DomainDN`);
+      lines.push(`    New-ADOrganizationalUnit -Name "${safeOu}" -Path $DomainDN`);
       lines.push(`}`);
     }
 
     lines.push(``);
     lines.push(`# 5. Création en masse des comptes utilisateurs AD`);
     for (const u of state.adUsers) {
+      const safeFullName = sanitizePsLiteral(u.fullName, "Utilisateur");
+      const safeSam = sanitizeIdent(u.username, "user");
+      const safeUserOu = sanitizePsLiteral(u.ou, "Users");
       lines.push(
-        `New-ADUser -Name "${u.fullName}" -SamAccountName "${u.username}" -UserPrincipalName "${u.username}@${state.domainFqdn}" -Path "OU=${u.ou},$DomainDN" -AccountPassword (ConvertTo-SecureString "<MDP_INITIAL_TEMPORAIRE>" -AsPlainText -Force) -ChangePasswordAtLogon $true -Enabled $true`
+        `New-ADUser -Name "${safeFullName}" -SamAccountName "${safeSam}" -UserPrincipalName "${safeSam}@${safeDomainFqdn}" -Path "OU=${safeUserOu},$DomainDN" -AccountPassword (ConvertTo-SecureString "<MDP_INITIAL_TEMPORAIRE>" -AsPlainText -Force) -ChangePasswordAtLogon $true -Enabled $true`
       );
     }
 
@@ -573,8 +686,10 @@ export function generateServerConfig(
       lines.push(``);
       lines.push(`# 6. Rôle DHCP & Étendues synchronisées avec les VLANs`);
       lines.push(`Install-WindowsFeature -Name DHCP -IncludeManagementTools`);
-      lines.push(`Add-DhcpServerInDC -DnsName "${state.hostname}.${state.domainFqdn}" -IPAddress "${ipInfo.ip}"`);
+      lines.push(`Add-DhcpServerInDC -DnsName "${safeHostname}.${safeDomainFqdn}" -IPAddress "${ipInfo.ip}"`);
       for (const v of vlansFromModule1) {
+        const vid = sanitizeInt(v.vlanId, 1, 4094, 10);
+        const vname = sanitizeIdent(v.name.replace(/\s+/g, "_"), `VLAN_${vid}`);
         const g = splitCidrHelper(v.gatewayCidr);
         const netUint = ipToUint32(g.network);
         if (netUint !== null) {
@@ -582,10 +697,10 @@ export function generateServerConfig(
           const startIp = uint32ToIp(netUint + 20);
           const endIp = uint32ToIp(netUint + Math.max(21, blockSize - 10));
           lines.push(
-            `Add-DhcpServerv4Scope -Name "VLAN${v.vlanId}_${v.name}" -StartRange "${startIp}" -EndRange "${endIp}" -SubnetMask "${g.mask}" -State Active`
+            `Add-DhcpServerv4Scope -Name "VLAN${vid}_${vname}" -StartRange "${startIp}" -EndRange "${endIp}" -SubnetMask "${g.mask}" -State Active`
           );
           lines.push(
-            `Set-DhcpServerv4OptionValue -ScopeId "${g.network}" -Router "${g.ip}" -DnsServer "${ipInfo.ip}" -DnsDomain "${state.domainFqdn}"`
+            `Set-DhcpServerv4OptionValue -ScopeId "${g.network}" -Router "${g.ip}" -DnsServer "${ipInfo.ip}" -DnsDomain "${safeDomainFqdn}"`
           );
         }
       }
@@ -598,14 +713,14 @@ export function generateServerConfig(
       lines.push(`# 7. Zone DNS de recherche inversée`);
       lines.push(`Add-DnsServerPrimaryZone -NetworkId "${ipInfo.network}/${ipInfo.prefix}" -ReplicationScope "Forest"`);
       lines.push(
-        `Add-DnsServerResourceRecordPtr -Name "${ipInfo.ip.split(".")[3]}" -ZoneName "${reverseZone}" -PtrDomainName "${state.hostname}.${state.domainFqdn}"`
+        `Add-DnsServerResourceRecordPtr -Name "${ipInfo.ip.split(".")[3]}" -ZoneName "${reverseZone}" -PtrDomainName "${safeHostname}.${safeDomainFqdn}"`
       );
     }
 
     return {
       code: lines.join("\n"),
       extension: "ps1",
-      filename: `deploy-${state.hostname.toLowerCase()}.ps1`,
+      filename: `deploy-${sanitizeFilenameBase(safeHostname, "srv-dc01")}.ps1`,
       checklist: [
         "Vérifier l'adressage IP et le nom d'hôte : ipconfig /all && hostname",
         "Contrôler la réplication et la santé AD DS : dcdiag /v",
@@ -622,7 +737,7 @@ export function generateServerConfig(
     `# Généré par NetOps TSSR Studio`,
     `set -euo pipefail`,
     ``,
-    `hostnamectl set-hostname "${state.hostname}"`,
+    `hostnamectl set-hostname "${safeHostname}"`,
     ``,
   ];
 
@@ -632,12 +747,12 @@ export function generateServerConfig(
     lines.push(`network:`);
     lines.push(`  version: 2`);
     lines.push(`  ethernets:`);
-    lines.push(`    ${state.interfaceName}:`);
+    lines.push(`    ${safeBashIntf}:`);
     lines.push(`      addresses:`);
-    lines.push(`        - ${state.ipCidr}`);
+    lines.push(`        - ${safeIpCidr}`);
     lines.push(`      routes:`);
     lines.push(`        - to: default`);
-    lines.push(`          via: ${state.gateway}`);
+    lines.push(`          via: ${safeGateway}`);
     lines.push(`      nameservers:`);
     lines.push(`        addresses: [${dnsList.join(", ") || "1.1.1.1"}]`);
     lines.push(`EOF`);
@@ -645,11 +760,11 @@ export function generateServerConfig(
     lines.push(`netplan apply`);
   } else {
     lines.push(`# 1. Configuration /etc/network/interfaces`);
-    lines.push(`cat << 'EOF' > /etc/network/interfaces.d/50-${state.interfaceName}`);
-    lines.push(`auto ${state.interfaceName}`);
-    lines.push(`iface ${state.interfaceName} inet static`);
+    lines.push(`cat << 'EOF' > /etc/network/interfaces.d/50-${safeBashIntf}`);
+    lines.push(`auto ${safeBashIntf}`);
+    lines.push(`iface ${safeBashIntf} inet static`);
     lines.push(`    address ${ipInfo.ip}/${ipInfo.prefix}`);
-    lines.push(`    gateway ${state.gateway}`);
+    lines.push(`    gateway ${safeGateway}`);
     lines.push(`    dns-nameservers ${dnsList.join(" ") || "1.1.1.1"}`);
     lines.push(`EOF`);
     lines.push(`systemctl restart networking`);
@@ -658,7 +773,7 @@ export function generateServerConfig(
   lines.push(``);
   lines.push(`# 2. Durcissement SSH (/etc/ssh/sshd_config.d/99-hardening.conf)`);
   lines.push(`cat << 'EOF' > /etc/ssh/sshd_config.d/99-hardening.conf`);
-  lines.push(`Port ${state.sshPort}`);
+  lines.push(`Port ${safeSshPort}`);
   lines.push(`PermitRootLogin no`);
   lines.push(`PasswordAuthentication no`);
   lines.push(`PubkeyAuthentication yes`);
@@ -672,7 +787,7 @@ export function generateServerConfig(
     lines.push(`# 3. Pare-feu UFW`);
     lines.push(`ufw default deny incoming`);
     lines.push(`ufw default allow outgoing`);
-    lines.push(`ufw allow ${state.sshPort}/tcp comment 'SSH Admin'`);
+    lines.push(`ufw allow ${safeSshPort}/tcp comment 'SSH Admin'`);
     if (state.enableLinuxDhcpDns) {
       lines.push(`ufw allow 53/udp comment 'DNS'`);
       lines.push(`ufw allow 53/tcp comment 'DNS'`);
@@ -689,7 +804,7 @@ export function generateServerConfig(
     lines.push(`    type filter hook input priority 0; policy drop;`);
     lines.push(`    ct state established,related accept`);
     lines.push(`    iif lo accept`);
-    lines.push(`    tcp dport ${state.sshPort} accept`);
+    lines.push(`    tcp dport ${safeSshPort} accept`);
     if (state.enableLinuxDhcpDns) {
       lines.push(`    udp dport { 53, 67 } accept`);
       lines.push(`    tcp dport 53 accept`);
@@ -706,19 +821,21 @@ export function generateServerConfig(
     lines.push(`# 4. Serveur DHCP (isc-dhcp-server) & DNS (Bind9)`);
     lines.push(`apt-get update && apt-get install -y isc-dhcp-server bind9 bind9utils`);
     lines.push(`cat << 'EOF' > /etc/dhcp/dhcpd.conf`);
-    lines.push(`option domain-name "${state.domainFqdn}";`);
+    lines.push(`option domain-name "${safeDomainFqdn}";`);
     lines.push(`option domain-name-servers ${ipInfo.ip};`);
     lines.push(`default-lease-time 3600;`);
     lines.push(`max-lease-time 86400;`);
     lines.push(`authoritative;`);
     for (const v of vlansFromModule1) {
+      const vid = sanitizeInt(v.vlanId, 1, 4094, 10);
+      const vname = sanitizeCliText(v.name, `VLAN_${vid}`);
       const g = splitCidrHelper(v.gatewayCidr);
       const netUint = ipToUint32(g.network);
       if (netUint !== null) {
         const blockSize = Math.pow(2, 32 - g.prefix);
         const startIp = uint32ToIp(netUint + 20);
         const endIp = uint32ToIp(netUint + Math.max(21, blockSize - 10));
-        lines.push(`# VLAN ${v.vlanId} - ${v.name}`);
+        lines.push(`# VLAN ${vid} - ${vname}`);
         lines.push(`subnet ${g.network} netmask ${g.mask} {`);
         lines.push(`  range ${startIp} ${endIp};`);
         lines.push(`  option routers ${g.ip};`);
@@ -732,10 +849,10 @@ export function generateServerConfig(
   return {
     code: lines.join("\n"),
     extension: "sh",
-    filename: `setup-${state.hostname.toLowerCase()}.sh`,
+    filename: `setup-${sanitizeFilenameBase(safeHostname, "srv-dc01")}.sh`,
     checklist: [
       "Vérifier l'adresse IP et la route par défaut : ip a && ip route",
-      `Tester la connexion SSH sur le port ${state.sshPort} avant de fermer la session courante`,
+      `Tester la connexion SSH sur le port ${safeSshPort} avant de fermer la session courante`,
       "Contrôler les règles pare-feu actives : ufw status verbose (ou nft list ruleset)",
       "Vérifier les services réseau : ss -tulnp && systemctl status ssh",
     ],

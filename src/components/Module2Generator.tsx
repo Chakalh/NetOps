@@ -16,6 +16,7 @@ import {
   generateSwitchingConfig,
 } from "../utils/configGenerators";
 import { CodeOutputCard } from "./CodeOutputCard";
+import { LearningSection } from "./LearningSection";
 
 interface Module2GeneratorProps {
   vlsmSummary: VlsmSummary;
@@ -869,6 +870,8 @@ export function Module2Generator({
           </div>
         </div>
       )}
+
+      <LearningSection moduleId="generator" />
     </div>
   );
 }

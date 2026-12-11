@@ -2,6 +2,7 @@ import { AlertTriangle, ArrowRight, Download, Plus, Trash2 } from "lucide-react"
 import { VlsmSubnetRequest, VlsmSummary } from "../types/netops";
 import { exportVlsmToCsv } from "../utils/vlsm";
 import { triggerFileDownload } from "./CodeOutputCard";
+import { LearningSection } from "./LearningSection";
 
 interface Module1VlsmProps {
   baseCidr: string;
@@ -342,6 +343,8 @@ export function Module1Vlsm({
           </table>
         </div>
       </div>
+
+      <LearningSection moduleId="vlsm" />
     </div>
   );
 }

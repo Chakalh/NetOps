@@ -38,6 +38,8 @@ function clearVaultDataForDeviceId(deviceId: string | null) {
   }
 }
 
+let inMemoryFallbackId: string | null = null;
+
 export function getInstallationId(): string {
   const storageKey = isStandaloneMode() ? STANDALONE_INSTALL_KEY : BROWSER_INSTALL_KEY;
   try {
@@ -49,7 +51,10 @@ export function getInstallationId(): string {
     localStorage.setItem(storageKey, created);
     return created;
   } catch {
-    return "fallback-ephemeral-device";
+    if (!inMemoryFallbackId) {
+      inMemoryFallbackId = generateInstallationUuid();
+    }
+    return inMemoryFallbackId;
   }
 }
 
@@ -65,7 +70,7 @@ export function resetStandaloneInstallationId(): void {
     localStorage.setItem(STANDALONE_INSTALL_KEY, freshId);
     localStorage.setItem(AUTH_METHOD_PREF_KEY, "pin");
   } catch {
-    // ignore storage errors
+    inMemoryFallbackId = generateInstallationUuid();
   }
 }
 
@@ -82,6 +87,6 @@ export function resetCurrentInstallationId(): void {
     localStorage.setItem(storageKey, freshId);
     localStorage.setItem(AUTH_METHOD_PREF_KEY, "pin");
   } catch {
-    // ignore storage errors
+    inMemoryFallbackId = generateInstallationUuid();
   }
 }
