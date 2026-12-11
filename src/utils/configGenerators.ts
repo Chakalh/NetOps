@@ -27,6 +27,24 @@ function sanitizeIdent(val: string, fallback = "netops"): string {
   return cleaned || fallback;
 }
 
+function sanitizeHostnameToken(val: string, fallback = "netops"): string {
+  const cleaned = (val || "")
+    .replace(/[^a-zA-Z0-9._-]/g, "")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[.-]+|[.-]+$/g, "")
+    .slice(0, 64);
+  return cleaned || fallback;
+}
+
+function sanitizeLinuxInterfaceName(val: string, fallback = "eth0"): string {
+  const cleaned = (val || "")
+    .replace(/[^a-zA-Z0-9._-]/g, "")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[.-]+|[.-]+$/g, "")
+    .slice(0, 32);
+  return cleaned || fallback;
+}
+
 function sanitizeFilenameBase(val: string, fallback = "netops"): string {
   const cleaned = (val || "")
     .replace(/[^a-zA-Z0-9_-]/g, "-")
@@ -48,6 +66,12 @@ function sanitizeInterfaceRange(val: string, fallback = "Gi0/1"): string {
 
 function sanitizeIpOrCidrToken(val: string, fallback = "192.168.1.1"): string {
   const cleaned = (val || "").replace(/[^0-9a-fA-F.:/]/g, "").slice(0, 48);
+  return cleaned || fallback;
+}
+
+function sanitizeIpOnly(val: string, fallback = "192.168.1.1"): string {
+  const withoutPrefix = (val || "").split("/")[0] || "";
+  const cleaned = withoutPrefix.replace(/[^0-9a-fA-F.:]/g, "").slice(0, 45);
   return cleaned || fallback;
 }
 
@@ -131,12 +155,12 @@ function deriveIpv6GwFromCidr(cidr: string, fallback = "2001:db8:100::1"): strin
 }
 
 export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedOutput {
-  const safeHostname = sanitizeIdent(state.hostname, "SW-CORE");
-  const safeDomain = sanitizeIdent(state.domainName, "corp.local");
+  const safeHostname = sanitizeHostnameToken(state.hostname, "SW-CORE");
+  const safeDomain = sanitizeHostnameToken(state.domainName, "corp.local");
   const safeMgmtVlan = sanitizeInt(state.managementVlan, 1, 4094, 99);
   const safeMgmtCidr = sanitizeIpOrCidrToken(state.managementIpCidr, "10.20.99.1/24");
   const safeUplink = sanitizeInterfaceRange(state.uplinkInterface, "Gi0/24");
-  const safeDefaultGw = sanitizeIpOrCidrToken(state.defaultGateway, "10.20.99.254");
+  const safeDefaultGw = sanitizeIpOnly(state.defaultGateway, "10.20.99.254");
   const mgmt = splitCidrHelper(safeMgmtCidr);
 
   const enableIpv6 = Boolean(state.enableIpv6);
@@ -462,7 +486,7 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
 
   for (const v of state.vlans) {
     const vid = sanitizeInt(v.vlanId, 1, 4094, 10);
-    const vName = `vlan${vid}-${v.name.toLowerCase().replace(/[^a-z0-9]/g, "")}`;
+    const vName = `vlan${vid}-${v.name.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 24) || "net"}`;
     lines.push(`/interface vlan add interface=bridge-lan name=${vName} vlan-id=${vid}`);
     lines.push(`/ip address add address=${sanitizeIpOrCidrToken(v.gatewayCidr, "10.0.0.1/24")} interface=${vName}`);
     if (enableIpv6) {
@@ -523,13 +547,13 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
 }
 
 export function generateFirewallConfig(state: FirewallConfigState): GeneratedOutput {
-  const safeHostname = sanitizeIdent(state.hostname, "FW-EDGE");
+  const safeHostname = sanitizeHostnameToken(state.hostname, "FW-EDGE");
   const safeWanIntf = sanitizeIdent(state.wanInterface, "wan1");
   const safeLanIntf = sanitizeIdent(state.lanInterface, "lan");
   const safeDmzIntf = sanitizeIdent(state.dmzInterface, "dmz");
-  const safeWanGw = sanitizeIpOrCidrToken(state.wanGateway, "198.51.100.254");
-  const safeIpsecName = sanitizeIdent(state.ipsecName, "VPN-SITE2");
-  const safeIpsecPeer = sanitizeIpOrCidrToken(state.ipsecRemotePeer, "203.0.113.10");
+  const safeWanGw = sanitizeIpOnly(state.wanGateway, "198.51.100.254");
+  const safeIpsecName = sanitizeHostnameToken(state.ipsecName, "VPN-SITE2");
+  const safeIpsecPeer = sanitizeIpOnly(state.ipsecRemotePeer, "203.0.113.10");
   const safeIpsecPsk = sanitizeCliText(state.ipsecPskPlaceholder || "<PSK_FORTE>", "<PSK_FORTE>");
   const safeIpsecLocal = sanitizeIpOrCidrToken(state.ipsecLocalSubnet, "10.20.0.0/16");
   const safeIpsecRemote = sanitizeIpOrCidrToken(state.ipsecRemoteSubnet, "10.30.0.0/16");
@@ -841,25 +865,25 @@ export function generateServerConfig(
   state: ServerConfigState,
   vlansFromModule1: SwitchVlanEntry[]
 ): GeneratedOutput {
-  const safeHostname = sanitizeIdent(state.hostname, "SRV-DC01");
+  const safeHostname = sanitizeHostnameToken(state.hostname, "SRV-DC01");
   const safeInterface = sanitizePsLiteral(state.interfaceName, "eth0");
-  const safeBashIntf = sanitizeIdent(state.interfaceName, "eth0");
-  const safeGateway = sanitizeIpOrCidrToken(state.gateway, "10.20.1.254");
-  const safeDomainFqdn = sanitizeIdent(state.domainFqdn, "corp.local");
-  const safeNetbios = sanitizeIdent(state.netbiosName, "CORP");
+  const safeBashIntf = sanitizeLinuxInterfaceName(state.interfaceName, "eth0");
+  const safeGateway = sanitizeIpOnly(state.gateway, "10.20.1.254");
+  const safeDomainFqdn = sanitizeHostnameToken(state.domainFqdn, "corp.local");
+  const safeNetbios = sanitizeHostnameToken(state.netbiosName, "CORP");
   const safeSshPort = sanitizeInt(state.sshPort, 1, 65535, 22);
   const safeIpCidr = sanitizeIpOrCidrToken(state.ipCidr, "10.20.1.10/24");
 
   const ipInfo = splitCidrHelper(safeIpCidr);
   const enableIpv6 = Boolean(state.enableIpv6);
   const srvV6 = splitIpv6CidrHelper(state.ipv6Cidr || "", "fd10:20:10::10/64");
-  const safeIpv6Gateway = sanitizeIpv6OrCidrToken(
+  const safeIpv6Gateway = sanitizeIpOnly(
     state.ipv6Gateway || "",
     deriveIpv6GwFromCidr(srvV6.fullCidr, "fd10:20:10::1")
-  ).split("/")[0];
+  );
   const dnsList = state.dnsServers
     .split(",")
-    .map((d) => sanitizeIpOrCidrToken(d.trim(), ""))
+    .map((d) => sanitizeIpOnly(d.trim(), ""))
     .filter(Boolean);
 
   if (state.platform === "windows-ps") {

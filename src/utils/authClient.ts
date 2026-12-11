@@ -8,6 +8,7 @@ export interface BiometricCredentialItem {
   attachment?: "platform" | "any";
   publicKeySpki?: string;
   alg?: number;
+  signCount?: number;
   createdAt: string;
 }
 

@@ -368,6 +368,13 @@ export function calculateVlsm(
   };
 }
 
+function sanitizeCsvCell(val: string | number): string {
+  const str = String(val ?? "").replace(/[\r\n\0]+/g, " ");
+  const trimmed = str.trimStart();
+  const safe = trimmed !== "-" && /^[=+\-@\t]/.test(trimmed) ? `'${str}` : str;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
 export function exportVlsmToCsv(summary: VlsmSummary): string {
   const headers = [
     "VLAN ID",
@@ -388,7 +395,7 @@ export function exportVlsmToCsv(summary: VlsmSummary): string {
 
   const rows = summary.subnets.map((s) => [
     s.vlanId,
-    `"${s.name.replace(/"/g, '""')}"`,
+    sanitizeCsvCell(s.name),
     s.requiredHosts,
     s.usableHosts,
     `${s.utilizationPct}%`,
@@ -399,7 +406,9 @@ export function exportVlsmToCsv(summary: VlsmSummary): string {
     s.firstUsableIp,
     s.lastUsableIp,
     s.broadcastAddress,
-    ...(summary.ipv6Enabled ? [s.ipv6Cidr || "-", s.ipv6Gateway || "-"] : []),
+    ...(summary.ipv6Enabled
+      ? [sanitizeCsvCell(s.ipv6Cidr || "-"), sanitizeCsvCell(s.ipv6Gateway || "-")]
+      : []),
     s.overflow || s.ipv6Overflow ? "Dépassement bloc parent" : "OK",
   ]);
 

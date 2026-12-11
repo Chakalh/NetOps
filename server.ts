@@ -594,8 +594,14 @@ function isBlockedIpv6(ip: string): boolean {
   if ((hextets[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
   if ((hextets[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
   if ((hextets[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if (hextets[0] === 0x2002) return true; // 2002::/16 6to4 transition (embeds arbitrary IPv4)
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0000) return true; // 2001::/32 Teredo tunneling
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0002 && hextets[2] === 0x0000) return true; // 2001:2::/48 benchmarking
+  if (hextets[0] === 0x2001 && ((hextets[1] & 0xfff0) === 0x0010 || (hextets[1] & 0xfff0) === 0x0020)) return true; // ORCHID
   if (hextets[0] === 0x2001 && hextets[1] === 0x0db8) return true; // 2001:db8::/32 doc
+  if (hextets[0] === 0x3fff && (hextets[1] & 0xf000) === 0x0000) return true; // 3fff::/20 doc RFC 9637
   if (hextets[0] === 0x0100 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0) return true; // 100::/64 discard
+  if (hextets[0] === 0x0064 && hextets[1] === 0xff9b && hextets[2] === 0x0001) return true; // 64:ff9b:1::/48 NAT64 local
   if (hextets[0] === 0x0064 && hextets[1] === 0xff9b) {
     const v4 = `${(hextets[6] >> 8) & 0xff}.${hextets[6] & 0xff}.${(hextets[7] >> 8) & 0xff}.${hextets[7] & 0xff}`;
     return isBlockedIpv4(v4);
@@ -1504,12 +1510,27 @@ ${configText}
       }
 
       const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const allowedSeverities = new Set(["Critique", "Élevé", "Moyen", "Info"]);
+      const rawFindings = Array.isArray(parsed.findings) ? parsed.findings.slice(0, 50) : [];
+      const findings = rawFindings.map((item, idx) => {
+        const obj = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+        const rawSev = String(obj.severity || "Info");
+        return {
+          id: String(obj.id || `finding-${idx + 1}`).slice(0, 64),
+          severity: allowedSeverities.has(rawSev) ? rawSev : "Info",
+          title: String(obj.title || "Anomalie détectée").slice(0, 200),
+          lineHint: String(obj.lineHint || "").slice(0, 160),
+          snippet: String(obj.snippet || "").slice(0, 400),
+          risk: String(obj.risk || "").slice(0, 600),
+          patch: String(obj.patch || "").slice(0, 800),
+        };
+      });
       res.json({
         score: typeof parsed.score === "number" ? Math.min(100, Math.max(0, Math.round(parsed.score))) : 0,
-        detectedPlatform: String(parsed.detectedPlatform || equipmentType),
-        summary: String(parsed.summary || ""),
-        findings: Array.isArray(parsed.findings) ? parsed.findings : [],
-        correctedConfig: String(parsed.correctedConfig || ""),
+        detectedPlatform: String(parsed.detectedPlatform || equipmentType).slice(0, 80),
+        summary: String(parsed.summary || "").slice(0, 1500),
+        findings,
+        correctedConfig: String(parsed.correctedConfig || "").slice(0, 50000),
         quota,
       });
     } catch (err) {

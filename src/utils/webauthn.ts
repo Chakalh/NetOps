@@ -386,6 +386,10 @@ export async function authenticateWithBiometrics(
     throw new Error(verifyData.error || "Échec de validation biométrique.");
   }
 
+  if (verifyData.vaultBlob) {
+    saveVaultBlob(verifyData.vaultBlob);
+  }
+
   return { token: verifyData.token, expiresAt: verifyData.expiresAt };
 }
 
@@ -464,6 +468,16 @@ async function authenticateWithBiometricsLocal(): Promise<{
     }
   }
 
+  const signCount = new DataView(
+    authDataBytes.buffer,
+    authDataBytes.byteOffset + 33,
+    4
+  ).getUint32(0, false);
+  const knownSignCount = cred.signCount || 0;
+  if (knownSignCount > 0 && signCount > 0 && signCount <= knownSignCount) {
+    throw new Error("Compteur de signature incohérent.");
+  }
+
   const clientDataHash = new Uint8Array(
     await crypto.subtle.digest("SHA-256", clientDataBytes as BufferSource)
   );
@@ -511,6 +525,17 @@ async function authenticateWithBiometricsLocal(): Promise<{
 
   if (!verified) {
     throw new Error("Signature biométrique invalide.");
+  }
+
+  if (signCount > knownSignCount) {
+    const nextCreds = vault.credentials.map((c) =>
+      c.id === cred.id ? { ...c, signCount } : c
+    );
+    writeLocalVault({
+      ...vault,
+      credentials: nextCreds,
+      updatedAt: new Date().toISOString(),
+    });
   }
 
   return makeLocalSessionToken();

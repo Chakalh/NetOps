@@ -24,6 +24,7 @@ interface StatelessVaultPayload {
 }
 
 interface PendingChallengePayload {
+  jti: string;
   challenge: string;
   deviceId: string;
   rpId: string;
@@ -66,12 +67,15 @@ const LOCKOUT_MS = 60 * 1000;
 const SETUP_MAX_PER_HOUR = 12;
 const MAX_RATE_LIMIT_ENTRIES = 2000;
 const MAX_QUOTA_ENTRIES = 2000;
+const MAX_CHALLENGE_ENTRIES = 500;
 const MAX_WEBAUTHN_CREDENTIALS = 10;
 
 const EPHEMERAL_STATELESS_SECRET = crypto.randomBytes(32).toString("hex");
 const authRateLimits = new Map<string, { failures: number; lockedUntil: number }>();
 const setupQuotaMap = new Map<string, number[]>();
 const minTokenVersionByDevice = new Map<string, number>();
+const usedChallengeJtis = new Map<string, number>();
+const maxSignCountByCred = new Map<string, number>();
 
 function pruneMapIfFull<V>(map: Map<string, V>, maxEntries: number, isExpired?: (val: V) => boolean) {
   if (map.size < maxEntries) return;
@@ -263,7 +267,32 @@ function extractVaultBlob(req: express.Request, deviceId: string): StatelessVaul
   if (!raw) return null;
   const parsed = verifyBlob<StatelessVaultPayload>(raw);
   if (!parsed || parsed.deviceId !== deviceId) return null;
+  const vaultVer = typeof parsed.tokenVersion === "number" ? parsed.tokenVersion : 1;
+  const minVer = minTokenVersionByDevice.get(deviceId) || 1;
+  if (vaultVer < minVer) return null;
   return parsed;
+}
+
+function consumeChallengeOnce(
+  pending: PendingChallengePayload | null,
+  deviceId: string
+): pending is PendingChallengePayload {
+  const now = Date.now();
+  if (
+    !pending ||
+    typeof pending.jti !== "string" ||
+    pending.jti.length < 16 ||
+    pending.expiresAt <= now ||
+    pending.deviceId !== deviceId
+  ) {
+    return false;
+  }
+  if (usedChallengeJtis.has(pending.jti)) {
+    return false;
+  }
+  pruneMapIfFull(usedChallengeJtis, MAX_CHALLENGE_ENTRIES, (exp) => exp <= now);
+  usedChallengeJtis.set(pending.jti, pending.expiresAt);
+  return true;
 }
 
 function hashPinScrypt(pin: string, saltHex?: string): { salt: string; hash: string } {
@@ -433,8 +462,14 @@ function isBlockedIpv6(ip: string): boolean {
   if ((hextets[0] & 0xffc0) === 0xfe80) return true;
   if ((hextets[0] & 0xffc0) === 0xfec0) return true;
   if ((hextets[0] & 0xff00) === 0xff00) return true;
+  if (hextets[0] === 0x2002) return true;
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0000) return true;
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0002 && hextets[2] === 0x0000) return true;
+  if (hextets[0] === 0x2001 && ((hextets[1] & 0xfff0) === 0x0010 || (hextets[1] & 0xfff0) === 0x0020)) return true;
   if (hextets[0] === 0x2001 && hextets[1] === 0x0db8) return true;
+  if (hextets[0] === 0x3fff && (hextets[1] & 0xf000) === 0x0000) return true;
   if (hextets[0] === 0x0100 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0) return true;
+  if (hextets[0] === 0x0064 && hextets[1] === 0xff9b && hextets[2] === 0x0001) return true;
   if (hextets[0] === 0x0064 && hextets[1] === 0xff9b) {
     const v4 = `${(hextets[6] >> 8) & 0xff}.${hextets[6] & 0xff}.${(hextets[7] >> 8) & 0xff}.${hextets[7] & 0xff}`;
     return isBlockedIpv4(v4);
@@ -833,6 +868,7 @@ app.post("/api/auth/webauthn/register-options", requireAuth, (req, res) => {
   const attachment = req.body?.attachment === "any" ? "any" : "platform";
 
   const challengeId = signBlob<PendingChallengePayload>({
+    jti: crypto.randomUUID(),
     challenge,
     deviceId,
     rpId: hostname,
@@ -888,8 +924,8 @@ app.post("/api/auth/webauthn/register-verify", requireAuth, (req, res) => {
   }
 
   const pending = verifyBlob<PendingChallengePayload>(challengeId);
-  if (!pending || pending.expiresAt <= Date.now() || pending.deviceId !== deviceId) {
-    res.status(400).json({ error: "Défi biométrique expiré. Veuillez réessayer." });
+  if (!consumeChallengeOnce(pending, deviceId)) {
+    res.status(400).json({ error: "Défi biométrique expiré ou déjà utilisé. Veuillez réessayer." });
     return;
   }
 
@@ -979,6 +1015,7 @@ app.post("/api/auth/webauthn/login-options", (req, res) => {
   const hostname = resolveRequestHostname(req);
   const challenge = crypto.randomBytes(32).toString("base64url");
   const challengeId = signBlob<PendingChallengePayload>({
+    jti: crypto.randomUUID(),
     challenge,
     deviceId,
     rpId: hostname,
@@ -1031,8 +1068,8 @@ app.post("/api/auth/webauthn/login-verify", (req, res) => {
   }
 
   const pending = verifyBlob<PendingChallengePayload>(challengeId);
-  if (!pending || pending.expiresAt <= Date.now() || pending.deviceId !== deviceId) {
-    res.status(400).json({ error: "Défi biométrique expiré. Veuillez réessayer." });
+  if (!consumeChallengeOnce(pending, deviceId)) {
+    res.status(400).json({ error: "Défi biométrique expiré ou déjà utilisé. Veuillez réessayer." });
     return;
   }
 
@@ -1085,8 +1122,10 @@ app.post("/api/auth/webauthn/login-verify", (req, res) => {
       return;
     }
 
+    const credKey = `${deviceId}:${cred.id}`;
+    const knownSignCount = Math.max(cred.signCount || 0, maxSignCountByCred.get(credKey) || 0);
     const signCount = authDataBuf.readUInt32BE(33);
-    if (cred.signCount > 0 && signCount > 0 && signCount <= cred.signCount) {
+    if (knownSignCount > 0 && signCount > 0 && signCount <= knownSignCount) {
       recordDualAuthFailure(clientIp, deviceId);
       res.status(401).json({ error: "Compteur de signature incohérent." });
       return;
@@ -1113,9 +1152,26 @@ app.post("/api/auth/webauthn/login-verify", (req, res) => {
     }
 
     clearDualAuthFailures(clientIp, deviceId);
+    let updatedVaultBlob: string | undefined;
+    if (signCount > knownSignCount && vault) {
+      pruneMapIfFull(maxSignCountByCred, MAX_RATE_LIMIT_ENTRIES);
+      maxSignCountByCred.set(credKey, signCount);
+      const nextCredentials = vault.credentials.map((c) =>
+        c.id === cred.id ? { ...c, signCount } : c
+      );
+      updatedVaultBlob = signBlob<StatelessVaultPayload>({
+        ...vault,
+        credentials: nextCredentials,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     const tokenVersion = typeof vault?.tokenVersion === "number" ? vault.tokenVersion : 1;
     const session = signSessionToken(deviceId, tokenVersion);
-    res.json({ token: session.token, expiresAt: session.expiresAt });
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      ...(updatedVaultBlob ? { vaultBlob: updatedVaultBlob } : {}),
+    });
   } catch {
     recordDualAuthFailure(clientIp, deviceId);
     res.status(401).json({ error: "Échec de vérification biométrique." });
@@ -1394,12 +1450,27 @@ ${configText}
     }
 
     const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    const allowedSeverities = new Set(["Critique", "Élevé", "Moyen", "Info"]);
+    const rawFindings = Array.isArray(parsed.findings) ? parsed.findings.slice(0, 50) : [];
+    const findings = rawFindings.map((item, idx) => {
+      const obj = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+      const rawSev = String(obj.severity || "Info");
+      return {
+        id: String(obj.id || `finding-${idx + 1}`).slice(0, 64),
+        severity: allowedSeverities.has(rawSev) ? rawSev : "Info",
+        title: String(obj.title || "Anomalie détectée").slice(0, 200),
+        lineHint: String(obj.lineHint || "").slice(0, 160),
+        snippet: String(obj.snippet || "").slice(0, 400),
+        risk: String(obj.risk || "").slice(0, 600),
+        patch: String(obj.patch || "").slice(0, 800),
+      };
+    });
     res.json({
       score: typeof parsed.score === "number" ? Math.min(100, Math.max(0, Math.round(parsed.score))) : 0,
-      detectedPlatform: String(parsed.detectedPlatform || equipmentType),
-      summary: String(parsed.summary || ""),
-      findings: Array.isArray(parsed.findings) ? parsed.findings : [],
-      correctedConfig: String(parsed.correctedConfig || ""),
+      detectedPlatform: String(parsed.detectedPlatform || equipmentType).slice(0, 80),
+      summary: String(parsed.summary || "").slice(0, 1500),
+      findings,
+      correctedConfig: String(parsed.correctedConfig || "").slice(0, 50000),
       quota,
     });
   } catch (err) {
