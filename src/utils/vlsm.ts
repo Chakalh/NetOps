@@ -61,6 +61,11 @@ export function parseCidr(cidr: string): {
   };
 }
 
+export function usableHostsForPrefix(prefix: number): number {
+  const safe = Math.min(30, Math.max(8, Math.floor(prefix)));
+  return Math.pow(2, 32 - safe) - 2;
+}
+
 export function requiredPrefixForHosts(requiredHosts: number): number {
   const safeHosts = Math.max(1, Math.floor(requiredHosts));
   for (let hostBits = 2; hostBits <= 24; hostBits++) {
@@ -72,10 +77,125 @@ export function requiredPrefixForHosts(requiredHosts: number): number {
   return 8;
 }
 
+export function parseIpv6(ip: string): bigint | null {
+  const clean = ip.trim().toLowerCase();
+  if (!clean || clean.includes("%") || clean.includes(".")) return null;
+  const halves = clean.split("::");
+  if (halves.length > 2) return null;
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const parts = side.split(":");
+    const groups: number[] = [];
+    for (const part of parts) {
+      if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+      groups.push(parseInt(part, 16));
+    }
+    return groups;
+  };
+
+  const left = parseSide(halves[0]);
+  if (!left) return null;
+  let full: number[];
+  if (halves.length === 1) {
+    if (left.length !== 8) return null;
+    full = left;
+  } else {
+    const right = parseSide(halves[1]);
+    if (!right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    full = [...left, ...Array<number>(missing).fill(0), ...right];
+  }
+
+  let acc = 0n;
+  for (const g of full) {
+    acc = (acc << 16n) | BigInt(g);
+  }
+  return acc;
+}
+
+export function formatIpv6(addr: bigint): string {
+  const groups: number[] = [];
+  for (let i = 7; i >= 0; i--) {
+    groups.push(Number((addr >> BigInt(i * 16)) & 0xffffn));
+  }
+
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (curStart === -1) curStart = i;
+      curLen++;
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestLen < 2) {
+    bestStart = -1;
+    bestLen = 0;
+  }
+
+  const out: string[] = [];
+  for (let i = 0; i < 8; i++) {
+    if (i === bestStart) {
+      out.push("");
+      if (i === 0) out.push("");
+      i += bestLen - 1;
+      if (i === 7) out.push("");
+    } else {
+      out.push(groups[i].toString(16));
+    }
+  }
+  return out.join(":");
+}
+
+export function parseIpv6Cidr(cidr: string): {
+  networkBigInt: bigint;
+  prefix: number;
+  networkAddress: string;
+} | null {
+  const trimmed = cidr.trim();
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx === -1) return null;
+  const ipStr = trimmed.slice(0, slashIdx);
+  const prefixStr = trimmed.slice(slashIdx + 1);
+  if (!/^\d+$/.test(prefixStr)) return null;
+  const prefix = Number(prefixStr);
+  if (prefix < 32 || prefix > 64) return null;
+  const addr = parseIpv6(ipStr);
+  if (addr === null) return null;
+  const hostBits = BigInt(128 - prefix);
+  const mask = ((1n << 128n) - 1n) ^ ((1n << hostBits) - 1n);
+  const networkBigInt = addr & mask;
+  return {
+    networkBigInt,
+    prefix,
+    networkAddress: formatIpv6(networkBigInt),
+  };
+}
+
+export interface VlsmIpv6Options {
+  enabled: boolean;
+  baseIpv6Cidr: string;
+}
+
 export function calculateVlsm(
   baseCidr: string,
-  requests: VlsmSubnetRequest[]
+  requests: VlsmSubnetRequest[],
+  ipv6Options?: VlsmIpv6Options
 ): VlsmSummary {
+  const ipv6Enabled = Boolean(ipv6Options?.enabled);
+  const rawBaseIpv6 = (ipv6Options?.baseIpv6Cidr || "fd10:20::/48").trim();
+  const parsedV6 = ipv6Enabled ? parseIpv6Cidr(rawBaseIpv6) : null;
+
   const parsed = parseCidr(baseCidr);
   if (!parsed) {
     return {
@@ -90,28 +210,55 @@ export function calculateVlsm(
       usedPct: 0,
       hasOverflow: false,
       subnets: [],
+      ipv6Enabled,
+      baseIpv6Cidr: rawBaseIpv6,
+      validBaseIpv6: ipv6Enabled ? Boolean(parsedV6) : undefined,
+      baseIpv6Error:
+        ipv6Enabled && !parsedV6
+          ? "Préfixe IPv6 parent invalide. Exemple : fd10:20::/48 ou 2001:db8:20::/48 (préfixe /32 à /64)."
+          : undefined,
     };
   }
 
   const totalParentAddresses = Math.pow(2, 32 - parsed.prefix);
   const parentEndUint = parsed.networkUint + totalParentAddresses - 1;
 
-  // Sort descending by requiredHosts, deterministic tie-breaker by vlanId
-  const sorted = [...requests].sort((a, b) => {
-    if (b.requiredHosts !== a.requiredHosts) {
-      return b.requiredHosts - a.requiredHosts;
+  // Resolve effective prefix first and sort descending by allocated block size (smallest prefix first)
+  const resolved = requests.map((req) => {
+    const reqHosts = Math.max(1, Number(req.requiredHosts) || 1);
+    const hasCustomPrefix =
+      typeof req.customPrefix === "number" &&
+      Number.isInteger(req.customPrefix) &&
+      req.customPrefix >= 8 &&
+      req.customPrefix <= 30;
+    const effectivePrefix = hasCustomPrefix
+      ? req.customPrefix!
+      : requiredPrefixForHosts(reqHosts);
+    return { req, reqHosts, hasCustomPrefix, effectivePrefix };
+  });
+
+  const sorted = [...resolved].sort((a, b) => {
+    if (a.effectivePrefix !== b.effectivePrefix) {
+      return a.effectivePrefix - b.effectivePrefix;
     }
-    return a.vlanId - b.vlanId;
+    if (b.reqHosts !== a.reqHosts) {
+      return b.reqHosts - a.reqHosts;
+    }
+    return a.req.vlanId - b.req.vlanId;
   });
 
   let cursorUint = parsed.networkUint;
   let totalAllocated = 0;
   let hasOverflow = false;
+  let hasIpv6Overflow = false;
+  const maxIpv6Subnets = parsedV6 ? 1n << BigInt(64 - parsedV6.prefix) : 0n;
+  const usedIpv6Slots = new Set<bigint>();
+  let nextSeqIpv6Slot = 0n;
   const subnets: VlsmCalculatedSubnet[] = [];
 
-  for (const req of sorted) {
-    const reqHosts = Math.max(1, Number(req.requiredHosts) || 1);
-    const prefix = requiredPrefixForHosts(reqHosts);
+  for (const item of sorted) {
+    const { req, reqHosts, hasCustomPrefix, effectivePrefix } = item;
+    const prefix = effectivePrefix;
     const blockSize = Math.pow(2, 32 - prefix);
     const usableHosts = blockSize - 2;
 
@@ -123,7 +270,10 @@ export function calculateVlsm(
 
     const startUint = cursorUint;
     const endUint = startUint + blockSize - 1;
-    const overflow = endUint > parentEndUint;
+    const overflow =
+      blockSize > totalParentAddresses ||
+      startUint < parsed.networkUint ||
+      endUint > parentEndUint;
     if (overflow) {
       hasOverflow = true;
     } else {
@@ -133,6 +283,35 @@ export function calculateVlsm(
     const firstUsableIp = uint32ToIp(startUint + 1);
     const lastUsableIp = uint32ToIp(endUint - 1);
     const gatewayIp = req.gatewayPosition === "last" ? lastUsableIp : firstUsableIp;
+    const insufficientMask = reqHosts > usableHosts;
+
+    let ipv6Cidr: string | undefined;
+    let ipv6Gateway: string | undefined;
+    let ipv6Overflow = false;
+
+    if (ipv6Enabled && parsedV6) {
+      let slot: bigint;
+      const vlanCandidate = BigInt(Math.max(0, req.vlanId));
+      if (parsedV6.prefix <= 52 && vlanCandidate < maxIpv6Subnets && !usedIpv6Slots.has(vlanCandidate)) {
+        slot = vlanCandidate;
+      } else {
+        while (usedIpv6Slots.has(nextSeqIpv6Slot)) {
+          nextSeqIpv6Slot++;
+        }
+        slot = nextSeqIpv6Slot;
+        nextSeqIpv6Slot++;
+      }
+      usedIpv6Slots.add(slot);
+
+      if (slot >= maxIpv6Subnets) {
+        ipv6Overflow = true;
+        hasIpv6Overflow = true;
+      }
+      const net6 = parsedV6.networkBigInt + (slot << 64n);
+      const gw6 = req.gatewayPosition === "last" ? net6 + 0xfffen : net6 + 1n;
+      ipv6Cidr = `${formatIpv6(net6)}/64`;
+      ipv6Gateway = formatIpv6(gw6);
+    }
 
     subnets.push({
       id: req.id,
@@ -152,6 +331,11 @@ export function calculateVlsm(
       startUint,
       endUint,
       overflow,
+      isCustomMask: hasCustomPrefix,
+      insufficientMask,
+      ipv6Cidr,
+      ipv6Gateway,
+      ipv6Overflow,
     });
 
     cursorUint = endUint + 1;
@@ -173,6 +357,14 @@ export function calculateVlsm(
     usedPct,
     hasOverflow,
     subnets,
+    ipv6Enabled,
+    baseIpv6Cidr: parsedV6 ? `${parsedV6.networkAddress}/${parsedV6.prefix}` : rawBaseIpv6,
+    validBaseIpv6: ipv6Enabled ? Boolean(parsedV6) : undefined,
+    baseIpv6Error:
+      ipv6Enabled && !parsedV6
+        ? "Préfixe IPv6 parent invalide. Exemple : fd10:20::/48 ou 2001:db8:20::/48 (préfixe /32 à /64)."
+        : undefined,
+    hasIpv6Overflow,
   };
 }
 
@@ -190,6 +382,7 @@ export function exportVlsmToCsv(summary: VlsmSummary): string {
     "Première IP",
     "Dernière IP",
     "Broadcast",
+    ...(summary.ipv6Enabled ? ["Préfixe IPv6 (/64)", "Passerelle IPv6"] : []),
     "Statut",
   ];
 
@@ -206,7 +399,8 @@ export function exportVlsmToCsv(summary: VlsmSummary): string {
     s.firstUsableIp,
     s.lastUsableIp,
     s.broadcastAddress,
-    s.overflow ? "Dépassement bloc parent" : "OK",
+    ...(summary.ipv6Enabled ? [s.ipv6Cidr || "-", s.ipv6Gateway || "-"] : []),
+    s.overflow || s.ipv6Overflow ? "Dépassement bloc parent" : "OK",
   ]);
 
   return [headers.join(";"), ...rows.map((r) => r.join(";"))].join("\n");

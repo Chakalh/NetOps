@@ -4,7 +4,16 @@ import {
   SwitchVlanEntry,
   SwitchingConfigState,
 } from "../types/netops";
-import { ipToUint32, parseCidr, prefixToMask, prefixToWildcard, uint32ToIp } from "./vlsm";
+import {
+  formatIpv6,
+  ipToUint32,
+  parseCidr,
+  parseIpv6,
+  parseIpv6Cidr,
+  prefixToMask,
+  prefixToWildcard,
+  uint32ToIp,
+} from "./vlsm";
 
 export interface GeneratedOutput {
   code: string;
@@ -80,6 +89,47 @@ function splitCidrHelper(cidr: string): { ip: string; prefix: number; mask: stri
   };
 }
 
+function sanitizeIpv6OrCidrToken(val: string, fallback = "fd10:20:10::1/64"): string {
+  const cleaned = (val || "").replace(/[^0-9a-fA-F:/]/g, "").slice(0, 52);
+  return cleaned || fallback;
+}
+
+function buildDefaultVlanIpv6(vlanId: number): string {
+  const hex = Math.max(1, Math.min(4094, Math.trunc(vlanId))).toString(16);
+  return `fd10:20:${hex}::1/64`;
+}
+
+function splitIpv6CidrHelper(
+  cidr: string,
+  fallback = "fd10:20:10::1/64"
+): { ip: string; prefix: number; fullCidr: string; networkCidr: string } {
+  const cleaned = sanitizeIpv6OrCidrToken(cidr.trim(), fallback);
+  const slashIdx = cleaned.indexOf("/");
+  const fallbackIp = fallback.split("/")[0] || "fd10:20:10::1";
+  const ip = slashIdx === -1 ? cleaned : cleaned.slice(0, slashIdx) || fallbackIp;
+  const rawPrefix = slashIdx === -1 ? 64 : Number(cleaned.slice(slashIdx + 1));
+  const prefix = Number.isInteger(rawPrefix) && rawPrefix >= 1 && rawPrefix <= 128 ? rawPrefix : 64;
+  const fullCidr = `${ip}/${prefix}`;
+  const parsed = prefix >= 32 && prefix <= 64 ? parseIpv6Cidr(fullCidr) : null;
+  return {
+    ip,
+    prefix,
+    fullCidr,
+    networkCidr: parsed ? `${parsed.networkAddress}/${parsed.prefix}` : fullCidr,
+  };
+}
+
+function deriveIpv6GwFromCidr(cidr: string, fallback = "2001:db8:100::1"): string {
+  const parsed = parseIpv6Cidr(cidr);
+  if (!parsed) return fallback;
+  const addr = parseIpv6(cidr.split("/")[0] || "");
+  const gw = parsed.networkBigInt + 1n;
+  if (addr !== null && addr === gw) {
+    return formatIpv6(parsed.networkBigInt + 0xfffen);
+  }
+  return formatIpv6(gw);
+}
+
 export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedOutput {
   const safeHostname = sanitizeIdent(state.hostname, "SW-CORE");
   const safeDomain = sanitizeIdent(state.domainName, "corp.local");
@@ -89,6 +139,18 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
   const safeDefaultGw = sanitizeIpOrCidrToken(state.defaultGateway, "10.20.99.254");
   const mgmt = splitCidrHelper(safeMgmtCidr);
 
+  const enableIpv6 = Boolean(state.enableIpv6);
+  const mgmtVlanEntry = state.vlans.find((v) => sanitizeInt(v.vlanId, 1, 4094, 10) === safeMgmtVlan);
+  const mgmtV6 = splitIpv6CidrHelper(
+    mgmtVlanEntry?.ipv6Cidr || "",
+    buildDefaultVlanIpv6(safeMgmtVlan)
+  );
+  const firstLanV6 = splitIpv6CidrHelper(
+    state.vlans[0]?.ipv6Cidr || "",
+    buildDefaultVlanIpv6(state.vlans[0]?.vlanId || 10)
+  );
+  const defaultIpv6Gw = deriveIpv6GwFromCidr(firstLanV6.fullCidr, "fd10:20:10::fe");
+
   if (state.vendor === "cisco-ios") {
     const lines: string[] = [
       `! Configuration Cisco IOS générée par NetOps TSSR Studio`,
@@ -97,6 +159,7 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
       `ip domain-name ${safeDomain}`,
       `service password-encryption`,
       `no ip domain-lookup`,
+      ...(enableIpv6 ? [`ipv6 unicast-routing`] : []),
       `!`,
       `! Durcissement comptes & accès SSHv2`,
       `enable secret <MOT_DE_PASSE_ENABLE_FORT>`,
@@ -136,6 +199,10 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     lines.push(`interface Vlan${safeMgmtVlan}`);
     lines.push(` description MANAGEMENT_SWITCH`);
     lines.push(` ip address ${mgmt.ip} ${mgmt.mask}`);
+    if (enableIpv6) {
+      lines.push(` ipv6 address ${mgmtV6.fullCidr}`);
+      lines.push(` ipv6 enable`);
+    }
     lines.push(` no shutdown`);
 
     if (state.routingMode === "svi") {
@@ -150,6 +217,14 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
         lines.push(`interface Vlan${vid}`);
         lines.push(` description GW_${vdesc}`);
         lines.push(` ip address ${g.ip} ${g.mask}`);
+        if (enableIpv6) {
+          const v6 = splitIpv6CidrHelper(v.ipv6Cidr || "", buildDefaultVlanIpv6(vid));
+          lines.push(` ipv6 address ${v6.fullCidr}`);
+          lines.push(` ipv6 enable`);
+          if (state.routingProtocol === "ospf") {
+            lines.push(` ipv6 ospf 1 area 0`);
+          }
+        }
         lines.push(` no shutdown`);
       }
     } else {
@@ -165,6 +240,11 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
         lines.push(` description ROAS_${vdesc}`);
         lines.push(` encapsulation dot1Q ${vid}`);
         lines.push(` ip address ${g.ip} ${g.mask}`);
+        if (enableIpv6) {
+          const v6 = splitIpv6CidrHelper(v.ipv6Cidr || "", buildDefaultVlanIpv6(vid));
+          lines.push(` ipv6 address ${v6.fullCidr}`);
+          lines.push(` ipv6 enable`);
+        }
       }
     }
 
@@ -206,6 +286,9 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     lines.push(`! Routage`);
     if (state.routingProtocol === "static") {
       lines.push(`ip route 0.0.0.0 0.0.0.0 ${safeDefaultGw}`);
+      if (enableIpv6) {
+        lines.push(`ipv6 route ::/0 ${defaultIpv6Gw}`);
+      }
     } else {
       lines.push(`router ospf 1`);
       lines.push(` router-id ${mgmt.ip}`);
@@ -214,6 +297,11 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
         lines.push(` network ${g.network} ${g.wildcard} area 0`);
       }
       lines.push(` default-information originate`);
+      if (enableIpv6) {
+        lines.push(`ipv6 router ospf 1`);
+        lines.push(` router-id ${mgmt.ip}`);
+        lines.push(` default-information originate`);
+      }
     }
 
     lines.push(`!`);
@@ -239,6 +327,7 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
         "Valider les accès SSHv2 et l'absence de Telnet : show ip ssh",
         "Vérifier les baux protégés DHCP Snooping : show ip dhcp snooping",
         "Tester le routage et les routes OSPF/statiques : show ip route",
+        ...(enableIpv6 ? ["Contrôler les interfaces et routes IPv6 : show ipv6 interface brief && show ipv6 route"] : []),
       ],
     };
   }
@@ -268,6 +357,9 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     lines.push(`interface vlan ${safeMgmtVlan}`);
     lines.push(`    description MANAGEMENT`);
     lines.push(`    ip address ${safeMgmtCidr}`);
+    if (enableIpv6) {
+      lines.push(`    ipv6 address ${mgmtV6.fullCidr}`);
+    }
     lines.push(`    no shutdown`);
 
     if (state.routingMode === "svi") {
@@ -278,6 +370,10 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
         lines.push(`interface vlan ${vid}`);
         lines.push(`    description GW_${vdesc}`);
         lines.push(`    ip address ${sanitizeIpOrCidrToken(v.gatewayCidr, "10.0.0.1/24")}`);
+        if (enableIpv6) {
+          const v6 = splitIpv6CidrHelper(v.ipv6Cidr || "", buildDefaultVlanIpv6(vid));
+          lines.push(`    ipv6 address ${v6.fullCidr}`);
+        }
         lines.push(`    no shutdown`);
       }
     }
@@ -312,6 +408,9 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     lines.push(`!`);
     if (state.routingProtocol === "static") {
       lines.push(`ip route 0.0.0.0/0 ${safeDefaultGw}`);
+      if (enableIpv6) {
+        lines.push(`ipv6 route ::/0 ${defaultIpv6Gw}`);
+      }
     } else {
       lines.push(`router ospf 1`);
       lines.push(`    router-id ${mgmt.ip}`);
@@ -319,6 +418,15 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
       for (const v of state.vlans) {
         lines.push(`interface vlan ${sanitizeInt(v.vlanId, 1, 4094, 10)}`);
         lines.push(`    ip ospf 1 area 0.0.0.0`);
+      }
+      if (enableIpv6) {
+        lines.push(`router ospfv3 1`);
+        lines.push(`    router-id ${mgmt.ip}`);
+        lines.push(`    area 0.0.0.0`);
+        for (const v of state.vlans) {
+          lines.push(`interface vlan ${sanitizeInt(v.vlanId, 1, 4094, 10)}`);
+          lines.push(`    ipv6 ospfv3 1 area 0.0.0.0`);
+        }
       }
     }
     lines.push(`end`);
@@ -333,6 +441,7 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
         "Vérifier les interfaces L3 / SVI : show ip interface brief",
         "Valider Spanning-Tree et BPDU Guard : show spanning-tree",
         "Vérifier le routage et les voisins OSPF : show ip route / show ip ospf neighbors",
+        ...(enableIpv6 ? ["Vérifier les adresses et routes IPv6 : show ipv6 interface brief"] : []),
       ],
     };
   }
@@ -356,6 +465,10 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
     const vName = `vlan${vid}-${v.name.toLowerCase().replace(/[^a-z0-9]/g, "")}`;
     lines.push(`/interface vlan add interface=bridge-lan name=${vName} vlan-id=${vid}`);
     lines.push(`/ip address add address=${sanitizeIpOrCidrToken(v.gatewayCidr, "10.0.0.1/24")} interface=${vName}`);
+    if (enableIpv6) {
+      const v6 = splitIpv6CidrHelper(v.ipv6Cidr || "", buildDefaultVlanIpv6(vid));
+      lines.push(`/ipv6 address add address=${v6.fullCidr} interface=${vName} advertise=yes`);
+    }
   }
 
   lines.push(``);
@@ -379,12 +492,19 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
   lines.push(`# Routage`);
   if (state.routingProtocol === "static") {
     lines.push(`/ip route add dst-address=0.0.0.0/0 gateway=${safeDefaultGw}`);
+    if (enableIpv6) {
+      lines.push(`/ipv6 route add dst-address=::/0 gateway=${defaultIpv6Gw}`);
+    }
   } else {
     lines.push(`/routing ospf instance add name=ospf-core router-id=${mgmt.ip}`);
     lines.push(`/routing ospf area add instance=ospf-core name=backbone area-id=0.0.0.0`);
     for (const v of state.vlans) {
       const g = splitCidrHelper(v.gatewayCidr);
       lines.push(`/routing ospf interface-template add area=backbone networks=${g.network}/${g.prefix}`);
+    }
+    if (enableIpv6) {
+      lines.push(`/routing ospf instance add name=ospf-v3 version=3 router-id=${mgmt.ip}`);
+      lines.push(`/routing ospf area add instance=ospf-v3 name=backbone-v3 area-id=0.0.0.0`);
     }
   }
 
@@ -397,6 +517,7 @@ export function generateSwitchingConfig(state: SwitchingConfigState): GeneratedO
       "Contrôler les adresses IP et interfaces VLAN : /ip address print",
       "Valider la désactivation des services non chiffrés : /ip service print",
       "Vérifier la table de routage : /ip route print",
+      ...(enableIpv6 ? ["Contrôler les préfixes IPv6 annoncés : /ipv6 address print && /ipv6 nd print"] : []),
     ],
   };
 }
@@ -416,6 +537,11 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
   const wan = splitCidrHelper(state.wanIpCidr);
   const lan = splitCidrHelper(state.lanIpCidr);
   const dmz = splitCidrHelper(state.dmzIpCidr);
+  const enableIpv6 = Boolean(state.enableIpv6);
+  const wanV6 = splitIpv6CidrHelper(state.wanIpv6Cidr || "", "2001:db8:100::2/64");
+  const lanV6 = splitIpv6CidrHelper(state.lanIpv6Cidr || "", "fd10:20:10::1/64");
+  const dmzV6 = splitIpv6CidrHelper(state.dmzIpv6Cidr || "", "fd10:20:50::1/64");
+  const wanV6Gw = deriveIpv6GwFromCidr(wanV6.fullCidr, "2001:db8:100::1");
 
   if (state.vendor === "fortigate") {
     const lines: string[] = [
@@ -431,18 +557,42 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
       `        set mode static`,
       `        set ip ${wan.ip} ${wan.mask}`,
       `        set allowaccess ping`,
+      ...(enableIpv6
+        ? [
+            `        config ipv6`,
+            `            set ip6-address ${wanV6.fullCidr}`,
+            `            set ip6-allowaccess ping`,
+            `        end`,
+          ]
+        : []),
       `    next`,
       `    edit "${safeLanIntf}"`,
       `        set alias "LAN"`,
       `        set mode static`,
       `        set ip ${lan.ip} ${lan.mask}`,
       `        set allowaccess ping https ssh`,
+      ...(enableIpv6
+        ? [
+            `        config ipv6`,
+            `            set ip6-address ${lanV6.fullCidr}`,
+            `            set ip6-allowaccess ping https ssh`,
+            `        end`,
+          ]
+        : []),
       `    next`,
       `    edit "${safeDmzIntf}"`,
       `        set alias "DMZ"`,
       `        set mode static`,
       `        set ip ${dmz.ip} ${dmz.mask}`,
       `        set allowaccess ping`,
+      ...(enableIpv6
+        ? [
+            `        config ipv6`,
+            `            set ip6-address ${dmzV6.fullCidr}`,
+            `            set ip6-allowaccess ping`,
+            `        end`,
+          ]
+        : []),
       `    next`,
       `end`,
       ``,
@@ -453,6 +603,17 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
       `    next`,
       `end`,
       ``,
+      ...(enableIpv6
+        ? [
+            `config router static6`,
+            `    edit 1`,
+            `        set gateway ${wanV6Gw}`,
+            `        set device "${safeWanIntf}"`,
+            `    next`,
+            `end`,
+            ``,
+          ]
+        : []),
       `config firewall address`,
       `    edit "NET_LAN"`,
       `        set subnet ${lan.network} ${lan.mask}`,
@@ -462,6 +623,19 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
       `    next`,
       `end`,
       ``,
+      ...(enableIpv6
+        ? [
+            `config firewall address6`,
+            `    edit "NET_LAN_V6"`,
+            `        set ip6 ${lanV6.networkCidr}`,
+            `    next`,
+            `    edit "NET_DMZ_V6"`,
+            `        set ip6 ${dmzV6.networkCidr}`,
+            `    next`,
+            `end`,
+            ``,
+          ]
+        : []),
     ];
 
     if (state.dnatRules.length > 0) {
@@ -497,6 +671,41 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
       lines.push(`    next`);
     });
     lines.push(`end`);
+
+    if (enableIpv6) {
+      lines.push(``);
+      lines.push(`config firewall policy6`);
+      state.rules.forEach((r, idx) => {
+        const srcAddr6 =
+          r.srcAddr === "NET_LAN"
+            ? "NET_LAN_V6"
+            : r.srcAddr === "NET_DMZ"
+              ? "NET_DMZ_V6"
+              : r.srcAddr === "all"
+                ? "all"
+                : sanitizeIdent(r.srcAddr, "all");
+        const dstAddr6 =
+          r.dstAddr === "NET_LAN"
+            ? "NET_LAN_V6"
+            : r.dstAddr === "NET_DMZ"
+              ? "NET_DMZ_V6"
+              : r.dstAddr === "all"
+                ? "all"
+                : sanitizeIdent(r.dstAddr, "all");
+        lines.push(`    edit ${idx + 1}`);
+        lines.push(`        set name "${sanitizeCliText(r.name, `Rule_${idx + 1}`)}_V6"`);
+        lines.push(`        set srcintf "${sanitizeIdent(r.srcIntf, "any")}"`);
+        lines.push(`        set dstintf "${sanitizeIdent(r.dstIntf, "any")}"`);
+        lines.push(`        set srcaddr "${srcAddr6}"`);
+        lines.push(`        set dstaddr "${dstAddr6}"`);
+        lines.push(`        set action ${r.action === "ACCEPT" ? "accept" : "deny"}`);
+        lines.push(`        set schedule "always"`);
+        lines.push(`        set service "${sanitizeIdent(r.service, "ALL")}"`);
+        if (r.log) lines.push(`        set logtraffic all`);
+        lines.push(`    next`);
+      });
+      lines.push(`end`);
+    }
 
     if (state.enableIpsec) {
       const localSub = splitCidrHelper(safeIpsecLocal);
@@ -537,6 +746,7 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
         state.enableIpsec
           ? "Valider la montée Phase 1 & Phase 2 IPsec : get vpn ipsec tunnel summary"
           : "Tester le filtrage et la journalisation sur FortiAnalyzer/Syslog",
+        ...(enableIpv6 ? ["Contrôler la table de routage et politiques IPv6 : get router info6 routing-table"] : []),
       ],
     };
   }
@@ -549,6 +759,14 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
     `#   WAN (${safeWanIntf}) : ${sanitizeIpOrCidrToken(state.wanIpCidr)} | Gateway : ${safeWanGw}`,
     `#   LAN (${safeLanIntf}) : ${sanitizeIpOrCidrToken(state.lanIpCidr)}`,
     `#   DMZ (${safeDmzIntf}) : ${sanitizeIpOrCidrToken(state.dmzIpCidr)}`,
+    ...(enableIpv6
+      ? [
+          `# Interfaces IPv6 (Dual-Stack) :`,
+          `#   WAN6 (${safeWanIntf}) : ${wanV6.fullCidr} | Gateway6 : ${wanV6Gw}`,
+          `#   LAN6 (${safeLanIntf}) : ${lanV6.fullCidr}`,
+          `#   DMZ6 (${safeDmzIntf}) : ${dmzV6.fullCidr}`,
+        ]
+      : []),
     ``,
     `# Règles de filtrage pf (à importer dans Firewall > Rules)`,
   ];
@@ -562,6 +780,15 @@ export function generateFirewallConfig(state: FirewallConfigState): GeneratedOut
     lines.push(
       `${pfAction} ${logFlag} on ${srcIntf} inet from ${srcAddr} to ${dstAddr} label "${sanitizeCliText(r.name, "rule")}" # Service: ${sanitizeCliText(r.service, "ALL")}`
     );
+    if (enableIpv6) {
+      const srcAddr6 =
+        r.srcAddr === "NET_LAN" ? lanV6.networkCidr : r.srcAddr === "NET_DMZ" ? dmzV6.networkCidr : srcAddr;
+      const dstAddr6 =
+        r.dstAddr === "NET_LAN" ? lanV6.networkCidr : r.dstAddr === "NET_DMZ" ? dmzV6.networkCidr : dstAddr;
+      lines.push(
+        `${pfAction} ${logFlag} on ${srcIntf} inet6 from ${srcAddr6} to ${dstAddr6} label "${sanitizeCliText(r.name, "rule")}_V6" # Service: ${sanitizeCliText(r.service, "ALL")}`
+      );
+    }
   });
 
   if (state.dnatRules.length > 0) {
@@ -624,6 +851,12 @@ export function generateServerConfig(
   const safeIpCidr = sanitizeIpOrCidrToken(state.ipCidr, "10.20.1.10/24");
 
   const ipInfo = splitCidrHelper(safeIpCidr);
+  const enableIpv6 = Boolean(state.enableIpv6);
+  const srvV6 = splitIpv6CidrHelper(state.ipv6Cidr || "", "fd10:20:10::10/64");
+  const safeIpv6Gateway = sanitizeIpv6OrCidrToken(
+    state.ipv6Gateway || "",
+    deriveIpv6GwFromCidr(srvV6.fullCidr, "fd10:20:10::1")
+  ).split("/")[0];
   const dnsList = state.dnsServers
     .split(",")
     .map((d) => sanitizeIpOrCidrToken(d.trim(), ""))
@@ -641,6 +874,11 @@ export function generateServerConfig(
       `# 1. Configuration IP statique & DNS`,
       `$Adapter = Get-NetAdapter -Name "${safeInterface}"`,
       `New-NetIPAddress -InterfaceIndex $Adapter.ifIndex -IPAddress "${ipInfo.ip}" -PrefixLength ${ipInfo.prefix} -DefaultGateway "${safeGateway}"`,
+      ...(enableIpv6
+        ? [
+            `New-NetIPAddress -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv6 -IPAddress "${srvV6.ip}" -PrefixLength ${srvV6.prefix} -DefaultGateway "${safeIpv6Gateway}"`,
+          ]
+        : []),
       `Set-DnsClientServerAddress -InterfaceIndex $Adapter.ifIndex -ServerAddresses @(${dnsQuoted || `"${ipInfo.ip}"`})`,
       ``,
       `# 2. Renommage du serveur (redémarrage requis avant AD DS)`,
@@ -726,6 +964,7 @@ export function generateServerConfig(
         "Contrôler la réplication et la santé AD DS : dcdiag /v",
         "Tester la résolution DNS directe et inversée : Resolve-DnsName",
         "Vérifier l'autorisation du serveur DHCP dans AD : Get-DhcpServerInDC",
+        ...(enableIpv6 ? ["Valider l'adressage IPv6 : Get-NetIPAddress -AddressFamily IPv6"] : []),
       ],
     };
   }
@@ -750,9 +989,16 @@ export function generateServerConfig(
     lines.push(`    ${safeBashIntf}:`);
     lines.push(`      addresses:`);
     lines.push(`        - ${safeIpCidr}`);
+    if (enableIpv6) {
+      lines.push(`        - ${srvV6.fullCidr}`);
+    }
     lines.push(`      routes:`);
     lines.push(`        - to: default`);
     lines.push(`          via: ${safeGateway}`);
+    if (enableIpv6) {
+      lines.push(`        - to: "::/0"`);
+      lines.push(`          via: ${safeIpv6Gateway}`);
+    }
     lines.push(`      nameservers:`);
     lines.push(`        addresses: [${dnsList.join(", ") || "1.1.1.1"}]`);
     lines.push(`EOF`);
@@ -766,6 +1012,11 @@ export function generateServerConfig(
     lines.push(`    address ${ipInfo.ip}/${ipInfo.prefix}`);
     lines.push(`    gateway ${safeGateway}`);
     lines.push(`    dns-nameservers ${dnsList.join(" ") || "1.1.1.1"}`);
+    if (enableIpv6) {
+      lines.push(`iface ${safeBashIntf} inet6 static`);
+      lines.push(`    address ${srvV6.ip}/${srvV6.prefix}`);
+      lines.push(`    gateway ${safeIpv6Gateway}`);
+    }
     lines.push(`EOF`);
     lines.push(`systemctl restart networking`);
   }
@@ -810,6 +1061,9 @@ export function generateServerConfig(
       lines.push(`    tcp dport 53 accept`);
     }
     lines.push(`    icmp type echo-request limit rate 5/second accept`);
+    if (enableIpv6) {
+      lines.push(`    icmpv6 type { echo-request, nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept`);
+    }
     lines.push(`  }`);
     lines.push(`}`);
     lines.push(`EOF`);
@@ -855,6 +1109,7 @@ export function generateServerConfig(
       `Tester la connexion SSH sur le port ${safeSshPort} avant de fermer la session courante`,
       "Contrôler les règles pare-feu actives : ufw status verbose (ou nft list ruleset)",
       "Vérifier les services réseau : ss -tulnp && systemctl status ssh",
+      ...(enableIpv6 ? ["Valider la connectivité et routes IPv6 : ip -6 a && ip -6 route"] : []),
     ],
   };
 }

@@ -351,9 +351,10 @@ export async function exportCompletePdf(payload: CompletePdfPayload): Promise<st
     pdf.y + 17
   );
   pdf.doc.setTextColor(34, 211, 238);
+  const v6Label = vlsmSummary.ipv6Enabled && vlsmSummary.baseIpv6Cidr ? ` + ${vlsmSummary.baseIpv6Cidr}` : "";
   pdf.doc.text(
     toPdfSafeText(
-      `Plage IP : ${vlsmSummary.baseNetwork}/${vlsmSummary.basePrefix} | Core : ${switching.hostname} (${switching.vendor}) | FW : ${firewall.hostname} (${firewall.vendor}) | SRV : ${server.hostname}`
+      `Plage IP : ${vlsmSummary.baseNetwork}/${vlsmSummary.basePrefix}${v6Label} | Core : ${switching.hostname} (${switching.vendor}) | FW : ${firewall.hostname} (${firewall.vendor}) | SRV : ${server.hostname}`
     ),
     pdf.margin + 7,
     pdf.y + 24
@@ -390,24 +391,45 @@ export async function exportCompletePdf(payload: CompletePdfPayload): Promise<st
   // ================= MODULE 1 : VLSM =================
   pdf.addSectionHeader(
     "MODULE 1",
-    "Plan d'adressage IPv4 & Decoupage VLSM",
-    `Bloc parent : ${vlsmSummary.baseNetwork}/${vlsmSummary.basePrefix} | Adresses allouees : ${vlsmSummary.totalAllocatedAddresses} / ${vlsmSummary.totalParentAddresses} (${vlsmSummary.usedPct}%)`
+    vlsmSummary.ipv6Enabled
+      ? "Plan d'adressage Dual-Stack IPv4/IPv6 & Decoupage VLSM"
+      : "Plan d'adressage IPv4 & Decoupage VLSM",
+    `Bloc parent : ${vlsmSummary.baseNetwork}/${vlsmSummary.basePrefix}${
+      vlsmSummary.ipv6Enabled && vlsmSummary.baseIpv6Cidr ? ` | IPv6 : ${vlsmSummary.baseIpv6Cidr}` : ""
+    } | Adresses allouees : ${vlsmSummary.totalAllocatedAddresses} / ${vlsmSummary.totalParentAddresses} (${vlsmSummary.usedPct}%)`
   );
 
   if (vlsmSummary.validBase && vlsmSummary.subnets.length > 0) {
-    pdf.addTable(
-      ["VLAN", "Service", "Reseau CIDR", "Masque", "Passerelle", "Plage utilisable", "Hotes"],
-      [14, 34, 30, 28, 25, 37, 14],
-      vlsmSummary.subnets.map((s) => [
-        String(s.vlanId),
-        s.name,
-        `${s.networkAddress}/${s.prefix}`,
-        s.subnetMask,
-        s.gatewayIp,
-        `${s.firstUsableIp} - ${s.lastUsableIp}`,
-        `${s.requiredHosts}/${s.usableHosts}`,
-      ])
-    );
+    if (vlsmSummary.ipv6Enabled) {
+      pdf.addTable(
+        ["VLAN", "Service", "Reseau IPv4", "Masque", "Passerelle", "Plage utilisable", "IPv6 (/64) & GW", "Hotes"],
+        [11, 24, 24, 23, 21, 29, 38, 12],
+        vlsmSummary.subnets.map((s) => [
+          String(s.vlanId),
+          s.name,
+          `${s.networkAddress}/${s.prefix}`,
+          s.subnetMask,
+          s.gatewayIp,
+          `${s.firstUsableIp} - ${s.lastUsableIp}`,
+          s.ipv6Cidr ? `${s.ipv6Cidr} (${s.ipv6Gateway || "-"})` : "-",
+          `${s.requiredHosts}/${s.usableHosts}`,
+        ])
+      );
+    } else {
+      pdf.addTable(
+        ["VLAN", "Service", "Reseau CIDR", "Masque", "Passerelle", "Plage utilisable", "Hotes"],
+        [14, 34, 30, 28, 25, 37, 14],
+        vlsmSummary.subnets.map((s) => [
+          String(s.vlanId),
+          s.name,
+          `${s.networkAddress}/${s.prefix}`,
+          s.subnetMask,
+          s.gatewayIp,
+          `${s.firstUsableIp} - ${s.lastUsableIp}`,
+          `${s.requiredHosts}/${s.usableHosts}`,
+        ])
+      );
+    }
   } else {
     pdf.addParagraph(
       `Plan VLSM invalide ou vide : ${vlsmSummary.baseError || "aucun sous-reseau configure."}`

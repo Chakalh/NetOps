@@ -48,10 +48,12 @@ export function Module2Generator({
       vlanId: s.vlanId,
       name: s.name,
       gatewayCidr: `${s.gatewayIp}/${s.prefix}`,
+      ipv6Cidr: s.ipv6Gateway ? `${s.ipv6Gateway}/64` : undefined,
     }));
     const mgmt = imported.find((v) => v.vlanId === 99) || imported[imported.length - 1];
     onSwitchingChange({
       ...switching,
+      enableIpv6: Boolean(vlsmSummary.ipv6Enabled),
       vlans: imported,
       managementVlan: mgmt.vlanId,
       managementIpCidr: mgmt.gatewayCidr,
@@ -251,6 +253,7 @@ export function Module2Generator({
                   { key: "disableHttp", label: "Désactiver serveur HTTP" },
                   { key: "dhcpSnooping", label: "Activer DHCP Snooping" },
                   { key: "bpduGuard", label: "Spanning-Tree BPDU Guard" },
+                  { key: "enableIpv6", label: "Activer IPv6 (Dual-Stack)" },
                 ].map((opt) => (
                   <label key={opt.key} className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
                     <input
@@ -476,6 +479,64 @@ export function Module2Generator({
                     className="w-full px-3 py-2 rounded-lg bg-[#080D1A] border border-slate-700 text-xs font-mono text-slate-100"
                   />
                 </div>
+              </div>
+
+              {/* Dual-Stack IPv6 */}
+              <div className="pt-3 border-t border-slate-800 space-y-3">
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(firewall.enableIpv6)}
+                    onChange={(e) =>
+                      onFirewallChange({
+                        ...firewall,
+                        enableIpv6: e.target.checked,
+                        wanIpv6Cidr: firewall.wanIpv6Cidr || "2001:db8:100::2/64",
+                        lanIpv6Cidr: firewall.lanIpv6Cidr || "fd10:20:10::1/64",
+                        dmzIpv6Cidr: firewall.dmzIpv6Cidr || "fd10:20:50::1/64",
+                      })
+                    }
+                  />
+                  <span>Activer IPv6 (Dual-Stack interfaces, routes &amp; règles)</span>
+                </label>
+
+                {firewall.enableIpv6 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">WAN IPv6 (CIDR)</label>
+                      <input
+                        type="text"
+                        value={firewall.wanIpv6Cidr || "2001:db8:100::2/64"}
+                        onChange={(e) =>
+                          onFirewallChange({ ...firewall, wanIpv6Cidr: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded bg-[#080D1A] border border-slate-700 text-xs font-mono text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">LAN IPv6 (CIDR)</label>
+                      <input
+                        type="text"
+                        value={firewall.lanIpv6Cidr || "fd10:20:10::1/64"}
+                        onChange={(e) =>
+                          onFirewallChange({ ...firewall, lanIpv6Cidr: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded bg-[#080D1A] border border-slate-700 text-xs font-mono text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">DMZ IPv6 (CIDR)</label>
+                      <input
+                        type="text"
+                        value={firewall.dmzIpv6Cidr || "fd10:20:50::1/64"}
+                        onChange={(e) =>
+                          onFirewallChange({ ...firewall, dmzIpv6Cidr: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded bg-[#080D1A] border border-slate-700 text-xs font-mono text-slate-100"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* VPN IPsec */}
@@ -735,6 +796,49 @@ export function Module2Generator({
                     className="w-full px-3 py-2 rounded-lg bg-[#080D1A] border border-slate-700 text-xs font-mono text-slate-100"
                   />
                 </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-800 space-y-3">
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(server.enableIpv6)}
+                    onChange={(e) =>
+                      onServerChange({
+                        ...server,
+                        enableIpv6: e.target.checked,
+                        ipv6Cidr: server.ipv6Cidr || "fd10:20:10::10/64",
+                        ipv6Gateway: server.ipv6Gateway || "fd10:20:10::1",
+                      })
+                    }
+                  />
+                  <span>Activer IPv6 (Dual-Stack sur l&apos;interface serveur)</span>
+                </label>
+
+                {server.enableIpv6 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">IPv6 Statique (CIDR)</label>
+                      <input
+                        type="text"
+                        value={server.ipv6Cidr || "fd10:20:10::10/64"}
+                        onChange={(e) => onServerChange({ ...server, ipv6Cidr: e.target.value })}
+                        className="w-full px-3 py-1.5 rounded-lg bg-[#080D1A] border border-slate-700 text-xs font-mono text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Passerelle IPv6</label>
+                      <input
+                        type="text"
+                        value={server.ipv6Gateway || "fd10:20:10::1"}
+                        onChange={(e) =>
+                          onServerChange({ ...server, ipv6Gateway: e.target.value })
+                        }
+                        className="w-full px-3 py-1.5 rounded-lg bg-[#080D1A] border border-slate-700 text-xs font-mono text-slate-100"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {server.platform === "windows-ps" ? (

@@ -5,6 +5,7 @@ export interface VlsmSubnetRequest {
   name: string;
   vlanId: number;
   requiredHosts: number;
+  customPrefix?: number | null;
   gatewayPosition: "first" | "last";
 }
 
@@ -26,6 +27,11 @@ export interface VlsmCalculatedSubnet {
   startUint: number;
   endUint: number;
   overflow: boolean;
+  isCustomMask?: boolean;
+  insufficientMask?: boolean;
+  ipv6Cidr?: string;
+  ipv6Gateway?: string;
+  ipv6Overflow?: boolean;
 }
 
 export interface VlsmSummary {
@@ -39,6 +45,11 @@ export interface VlsmSummary {
   usedPct: number;
   hasOverflow: boolean;
   subnets: VlsmCalculatedSubnet[];
+  ipv6Enabled?: boolean;
+  baseIpv6Cidr?: string;
+  validBaseIpv6?: boolean;
+  baseIpv6Error?: string;
+  hasIpv6Overflow?: boolean;
 }
 
 export type SwitchVendor = "cisco-ios" | "aruba-cx" | "mikrotik-ros";
@@ -62,6 +73,7 @@ export interface SwitchVlanEntry {
   vlanId: number;
   name: string;
   gatewayCidr: string;
+  ipv6Cidr?: string;
 }
 
 export interface SwitchingConfigState {
@@ -75,6 +87,7 @@ export interface SwitchingConfigState {
   disableHttp: boolean;
   dhcpSnooping: boolean;
   bpduGuard: boolean;
+  enableIpv6?: boolean;
   routingMode: RoutingMode;
   routingProtocol: DynamicRoutingProtocol;
   uplinkInterface: string;
@@ -117,6 +130,10 @@ export interface FirewallConfigState {
   lanIpCidr: string;
   dmzInterface: string;
   dmzIpCidr: string;
+  enableIpv6?: boolean;
+  wanIpv6Cidr?: string;
+  lanIpv6Cidr?: string;
+  dmzIpv6Cidr?: string;
   enableIpsec: boolean;
   ipsecName: string;
   ipsecRemotePeer: string;
@@ -143,6 +160,9 @@ export interface ServerConfigState {
   ipCidr: string;
   gateway: string;
   dnsServers: string;
+  enableIpv6?: boolean;
+  ipv6Cidr?: string;
+  ipv6Gateway?: string;
   // Windows
   domainFqdn: string;
   netbiosName: string;

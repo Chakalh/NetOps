@@ -61,6 +61,8 @@ const AUTH_METHOD_PREF_KEY = "netops_auth_method_pref";
 
 interface PersistedState {
   baseCidr: string;
+  ipv6Enabled?: boolean;
+  baseIpv6Cidr?: string;
   vlsmRequests: VlsmSubnetRequest[];
   switching: SwitchingConfigState;
   firewall: FirewallConfigState;
@@ -88,6 +90,8 @@ function loadInitialState(): PersistedState {
       const reports = purgeExpiredReports(parsed.tcpReports || [], retentionDays);
       return {
         baseCidr: parsed.baseCidr || DEFAULT_BASE_CIDR,
+        ipv6Enabled: Boolean(parsed.ipv6Enabled),
+        baseIpv6Cidr: parsed.baseIpv6Cidr || "fd10:20::/48",
         vlsmRequests: parsed.vlsmRequests?.length ? parsed.vlsmRequests : DEFAULT_VLSM_SUBNETS,
         switching: parsed.switching || INITIAL_SWITCHING_STATE,
         firewall: parsed.firewall || INITIAL_FIREWALL_STATE,
@@ -104,6 +108,8 @@ function loadInitialState(): PersistedState {
 
   return {
     baseCidr: DEFAULT_BASE_CIDR,
+    ipv6Enabled: false,
+    baseIpv6Cidr: "fd10:20::/48",
     vlsmRequests: DEFAULT_VLSM_SUBNETS,
     switching: INITIAL_SWITCHING_STATE,
     firewall: INITIAL_FIREWALL_STATE,
@@ -126,7 +132,7 @@ const NAV_ITEMS: Array<{
     id: "vlsm",
     label: "Calculateur VLSM",
     shortLabel: "VLSM",
-    sublabel: "Plan d'adressage IPv4",
+    sublabel: "Plan d'adressage IPv4 / IPv6",
     icon: Calculator,
   },
   {
@@ -233,6 +239,8 @@ function NetOpsApp() {
   const [latestAuditReport, setLatestAuditReport] = useState<AuditReport | null>(null);
 
   const [baseCidr, setBaseCidr] = useState<string>(initial.baseCidr);
+  const [ipv6Enabled, setIpv6Enabled] = useState<boolean>(Boolean(initial.ipv6Enabled));
+  const [baseIpv6Cidr, setBaseIpv6Cidr] = useState<string>(initial.baseIpv6Cidr || "fd10:20::/48");
   const [vlsmRequests, setVlsmRequests] = useState<VlsmSubnetRequest[]>(initial.vlsmRequests);
   const [switching, setSwitching] = useState<SwitchingConfigState>(initial.switching);
   const [firewall, setFirewall] = useState<FirewallConfigState>(initial.firewall);
@@ -243,8 +251,8 @@ function NetOpsApp() {
   const [criticalPortsStr, setCriticalPortsStr] = useState<string>(initial.criticalPortsStr);
 
   const vlsmSummary = useMemo(
-    () => calculateVlsm(baseCidr, vlsmRequests),
-    [baseCidr, vlsmRequests]
+    () => calculateVlsm(baseCidr, vlsmRequests, { enabled: ipv6Enabled, baseIpv6Cidr }),
+    [baseCidr, vlsmRequests, ipv6Enabled, baseIpv6Cidr]
   );
 
   const liveHealthChecks = useMemo(
@@ -347,6 +355,8 @@ function NetOpsApp() {
     const cleanReports = purgeExpiredReports(tcpReports, retentionDays);
     const payload: PersistedState = {
       baseCidr,
+      ipv6Enabled,
+      baseIpv6Cidr,
       vlsmRequests,
       switching,
       firewall,
@@ -363,6 +373,8 @@ function NetOpsApp() {
     }
   }, [
     baseCidr,
+    ipv6Enabled,
+    baseIpv6Cidr,
     vlsmRequests,
     switching,
     firewall,
@@ -380,13 +392,35 @@ function NetOpsApp() {
       vlanId: s.vlanId,
       name: s.name,
       gatewayCidr: `${s.gatewayIp}/${s.prefix}`,
+      ipv6Cidr: s.ipv6Gateway ? `${s.ipv6Gateway}/64` : undefined,
     }));
     const mgmt = importedVlans.find((v) => v.vlanId === 99) || importedVlans[importedVlans.length - 1];
+    const primaryVlan = importedVlans[0];
+    const dmzVlan =
+      importedVlans.find((v) => v.name.toLowerCase().includes("dmz")) ||
+      importedVlans[1] ||
+      primaryVlan;
     setSwitching((prev) => ({
       ...prev,
+      enableIpv6: ipv6Enabled,
       vlans: importedVlans,
       managementVlan: mgmt.vlanId,
       managementIpCidr: mgmt.gatewayCidr,
+    }));
+    setFirewall((prev) => ({
+      ...prev,
+      enableIpv6: ipv6Enabled,
+      lanIpv6Cidr: primaryVlan?.ipv6Cidr || prev.lanIpv6Cidr,
+      dmzIpv6Cidr: dmzVlan?.ipv6Cidr || prev.dmzIpv6Cidr,
+    }));
+    setServer((prev) => ({
+      ...prev,
+      enableIpv6: ipv6Enabled,
+      ipv6Gateway: primaryVlan?.ipv6Cidr?.split("/")[0] || prev.ipv6Gateway,
+      ipv6Cidr:
+        primaryVlan?.ipv6Cidr
+          ? `${primaryVlan.ipv6Cidr.split("/")[0].replace(/:1$/, ":10")}/64`
+          : prev.ipv6Cidr,
     }));
     setActiveModule("generator");
   };
@@ -413,6 +447,13 @@ function NetOpsApp() {
     const mgmt = importedVlans.find((v) => v.vlanId === 99) || importedVlans[importedVlans.length - 1];
 
     setBaseCidr(scenario.baseCidr);
+    setIpv6Enabled(
+      Boolean(
+        scenario.switching.enableIpv6 ||
+          scenario.firewall.enableIpv6 ||
+          scenario.server.enableIpv6
+      )
+    );
     setVlsmRequests(scenario.subnets);
     setSwitching({
       ...scenario.switching,
@@ -775,6 +816,10 @@ function NetOpsApp() {
               onRequestsChange={setVlsmRequests}
               summary={vlsmSummary}
               onSyncToGenerator={handleSyncToGenerator}
+              ipv6Enabled={ipv6Enabled}
+              onIpv6EnabledChange={setIpv6Enabled}
+              baseIpv6Cidr={baseIpv6Cidr}
+              onBaseIpv6CidrChange={setBaseIpv6Cidr}
             />
           )}
 
