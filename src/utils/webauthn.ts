@@ -205,14 +205,17 @@ export async function registerBiometricDevice(
       ? response.getPublicKeyAlgorithm()
       : -7;
 
+  const credId = arrayBufferToBase64Url(credential.rawId);
+  const publicKeySpki = arrayBufferToBase64(spkiBuffer);
+
   const verifyResp = await fetch("/api/auth/webauthn/register-verify", {
     method: "POST",
     headers: baseHeaders,
     body: JSON.stringify({
       challengeId: optData.challengeId,
-      credentialId: arrayBufferToBase64Url(credential.rawId),
+      credentialId: credId,
       clientDataJSON: arrayBufferToBase64Url(response.clientDataJSON),
-      publicKeySpki: arrayBufferToBase64(spkiBuffer),
+      publicKeySpki,
       alg,
       label,
       attachment,
@@ -226,6 +229,27 @@ export async function registerBiometricDevice(
   }
   if (verifyData.vaultBlob) {
     saveVaultBlob(verifyData.vaultBlob);
+  }
+
+  const localVault = readLocalVault();
+  if (localVault) {
+    const safeLabel =
+      label.trim().length > 0 ? label.trim().slice(0, 64) : "Authentificateur biométrique";
+    const nextLocalCreds = localVault.credentials.filter((c) => c.id !== credId);
+    nextLocalCreds.push({
+      id: credId,
+      label: safeLabel,
+      attachment,
+      publicKeySpki,
+      alg,
+      signCount: 0,
+      createdAt: new Date().toISOString(),
+    });
+    writeLocalVault({
+      ...localVault,
+      credentials: nextLocalCreds,
+      updatedAt: new Date().toISOString(),
+    });
   }
 
   return verifyData.credentials as BiometricCredentialSummary[];
@@ -322,9 +346,11 @@ export async function authenticateWithBiometrics(
 ): Promise<{
   token: string;
   expiresAt: number;
+  mode: AuthBackendMode;
 }> {
   if (mode === "local") {
-    return authenticateWithBiometricsLocal();
+    const localSession = await authenticateWithBiometricsLocal();
+    return { ...localSession, mode: "local" };
   }
 
   const vaultBlob = getSavedVaultBlob();
@@ -334,14 +360,27 @@ export async function authenticateWithBiometrics(
   };
   if (vaultBlob) baseHeaders["X-Vault-Blob"] = vaultBlob;
 
-  const optResp = await fetch("/api/auth/webauthn/login-options", {
-    method: "POST",
-    headers: baseHeaders,
-    body: JSON.stringify({ vaultBlob }),
-  });
-  const optData = await optResp.json();
-  if (!optResp.ok) {
-    throw new Error(optData.error || "Aucun appareil biométrique enregistré.");
+  let optData: any;
+  try {
+    const optResp = await fetch("/api/auth/webauthn/login-options", {
+      method: "POST",
+      headers: baseHeaders,
+      body: JSON.stringify({ vaultBlob }),
+    });
+    if (optResp.status === 404 && readLocalVault()?.credentials?.length) {
+      const localSession = await authenticateWithBiometricsLocal();
+      return { ...localSession, mode: "local" };
+    }
+    optData = await optResp.json();
+    if (!optResp.ok) {
+      throw new Error(optData.error || "Aucun appareil biométrique enregistré.");
+    }
+  } catch (err) {
+    if (err instanceof TypeError && readLocalVault()?.credentials?.length) {
+      const localSession = await authenticateWithBiometricsLocal();
+      return { ...localSession, mode: "local" };
+    }
+    throw err;
   }
 
   const serverOpts = optData.options;
@@ -390,7 +429,7 @@ export async function authenticateWithBiometrics(
     saveVaultBlob(verifyData.vaultBlob);
   }
 
-  return { token: verifyData.token, expiresAt: verifyData.expiresAt };
+  return { token: verifyData.token, expiresAt: verifyData.expiresAt, mode };
 }
 
 async function authenticateWithBiometricsLocal(): Promise<{
@@ -578,6 +617,14 @@ export async function deleteBiometricCredential(
   if (!resp.ok) throw new Error(data.error || "Erreur de suppression.");
   if (data.vaultBlob) {
     saveVaultBlob(data.vaultBlob);
+  }
+  const localVault = readLocalVault();
+  if (localVault) {
+    writeLocalVault({
+      ...localVault,
+      credentials: localVault.credentials.filter((c) => c.id !== id),
+      updatedAt: new Date().toISOString(),
+    });
   }
   return (data.credentials || []) as BiometricCredentialSummary[];
 }

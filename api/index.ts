@@ -760,7 +760,11 @@ app.post("/api/auth/verify-pin", (req, res) => {
   clearDualAuthFailures(clientIp, deviceId);
   const tokenVersion = typeof vault?.tokenVersion === "number" ? vault.tokenVersion : 1;
   const session = signSessionToken(deviceId, tokenVersion);
-  res.json({ token: session.token, expiresAt: session.expiresAt });
+  res.json({
+    token: session.token,
+    expiresAt: session.expiresAt,
+    envManaged: Boolean(getEnvPin()),
+  });
 });
 
 app.post("/api/auth/change-pin", requireAuth, (req, res) => {

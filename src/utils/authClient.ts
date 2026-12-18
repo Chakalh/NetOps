@@ -162,140 +162,26 @@ function isJsonResponse(resp: Response): boolean {
   return ct.toLowerCase().includes("application/json");
 }
 
-export async function fetchAuthStatus(authToken: string | null): Promise<AuthStatusResult> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 3000);
-
-  try {
-    const headers: Record<string, string> = {
-      "X-Device-Id": getInstallationId(),
-    };
-    const vaultBlob = getSavedVaultBlob();
-    if (vaultBlob) {
-      headers["X-Vault-Blob"] = vaultBlob;
-    }
-    if (authToken && !isLocalSessionToken(authToken)) {
-      headers.Authorization = `Bearer ${authToken}`;
-    }
-
-    const resp = await fetch("/api/auth/status", {
-      headers,
-      signal: controller.signal,
-    });
-
-    if (resp.ok && isJsonResponse(resp)) {
-      const data = await resp.json();
-      const mode: AuthBackendMode = data.mode === "serverless" ? "serverless" : "server";
-      return {
-        mode,
-        requiresSetup: Boolean(data.requiresSetup),
-        envManaged: Boolean(data.envManaged),
-        authenticated: Boolean(data.authenticated),
-        hasBiometrics: Boolean(data.hasBiometrics),
-        credentials: Array.isArray(data.credentials) ? data.credentials : [],
-      };
-    }
-  } catch {
-    // Static host (Vercel without API / offline PWA) -> fall through to local PBKDF2 vault
-  } finally {
-    clearTimeout(timeout);
-  }
-
-  const localVault = readLocalVault();
-  const isLocalAuth = isLocalSessionToken(authToken);
-  return {
-    mode: "local",
-    requiresSetup: !localVault,
-    envManaged: false,
-    authenticated: isLocalAuth,
-    hasBiometrics: Boolean(localVault?.credentials?.length),
-    credentials: isLocalAuth && localVault ? localVault.credentials : [],
-  };
-}
-
-export async function setupInstallationPin(
+async function savePinToLocalVault(
   pin: string,
-  preferredMode: AuthBackendMode
-): Promise<{ token: string; expiresAt: number; mode: AuthBackendMode }> {
-  if (preferredMode !== "local") {
-    try {
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        "X-Device-Id": getInstallationId(),
-      };
-      const existingBlob = getSavedVaultBlob();
-      if (existingBlob) headers["X-Vault-Blob"] = existingBlob;
-
-      const resp = await fetch("/api/auth/setup-pin", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ pin }),
-      });
-
-      if (isJsonResponse(resp)) {
-        const data = await resp.json();
-        if (!resp.ok) {
-          throw new AuthPinError(data.error || "Erreur lors de l'enregistrement du PIN.");
-        }
-        if (data.vaultBlob) {
-          saveVaultBlob(data.vaultBlob);
-        }
-        return { token: data.token, expiresAt: data.expiresAt, mode: preferredMode };
-      }
-    } catch (err) {
-      if (err instanceof AuthPinError) throw err;
-      // Non-JSON / 404 / offline -> fall through to local vault setup
-    }
-  }
-
+  credentials?: BiometricCredentialItem[]
+): Promise<void> {
   const { salt, hash } = await hashPinPbkdf2(pin);
+  const existing = readLocalVault();
   writeLocalVault({
     pinSalt: salt,
     pinHash: hash,
-    credentials: [],
+    credentials: credentials ?? existing?.credentials ?? [],
     failures: 0,
     lockedUntil: 0,
     updatedAt: new Date().toISOString(),
   });
-  const session = makeLocalSessionToken();
-  return { ...session, mode: "local" };
+  if (typeof navigator !== "undefined" && navigator.storage?.persist) {
+    void navigator.storage.persist().catch(() => {});
+  }
 }
 
-export async function verifyInstallationPin(
-  pin: string,
-  mode: AuthBackendMode
-): Promise<{ token: string; expiresAt: number; mode: AuthBackendMode }> {
-  if (mode !== "local") {
-    try {
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        "X-Device-Id": getInstallationId(),
-      };
-      const vaultBlob = getSavedVaultBlob();
-      if (vaultBlob) headers["X-Vault-Blob"] = vaultBlob;
-
-      const resp = await fetch("/api/auth/verify-pin", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ pin, vaultBlob }),
-      });
-
-      if (isJsonResponse(resp)) {
-        const data = await resp.json();
-        if (!resp.ok) {
-          throw new AuthPinError(
-            data.error || "Code PIN incorrect.",
-            typeof data.retryAfterSec === "number" ? data.retryAfterSec : undefined
-          );
-        }
-        return { token: data.token, expiresAt: data.expiresAt, mode };
-      }
-    } catch (err) {
-      if (err instanceof AuthPinError) throw err;
-      // Network offline or static host -> check local vault if present
-    }
-  }
-
+async function verifyPinAgainstLocalVault(pin: string): Promise<LocalVaultData> {
   const vault = readLocalVault();
   if (!vault) {
     throw new AuthPinError("Aucun code PIN configuré sur cette installation.");
@@ -334,11 +220,197 @@ export async function verifyInstallationPin(
     );
   }
 
-  writeLocalVault({
+  const clearedVault: LocalVaultData = {
     ...vault,
     failures: 0,
     lockedUntil: 0,
-  });
+  };
+  writeLocalVault(clearedVault);
+  return clearedVault;
+}
+
+export async function fetchAuthStatus(authToken: string | null): Promise<AuthStatusResult> {
+  const localVault = readLocalVault();
+  if (isLocalSessionToken(authToken)) {
+    return {
+      mode: "local",
+      requiresSetup: !localVault,
+      envManaged: false,
+      authenticated: true,
+      hasBiometrics: Boolean(localVault?.credentials?.length),
+      credentials: localVault ? localVault.credentials : [],
+    };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
+
+  try {
+    const headers: Record<string, string> = {
+      "X-Device-Id": getInstallationId(),
+    };
+    const vaultBlob = getSavedVaultBlob();
+    if (vaultBlob) {
+      headers["X-Vault-Blob"] = vaultBlob;
+    }
+    if (authToken) {
+      headers.Authorization = `Bearer ${authToken}`;
+    }
+
+    const resp = await fetch("/api/auth/status", {
+      headers,
+      signal: controller.signal,
+    });
+
+    if (resp.ok && isJsonResponse(resp)) {
+      const data = await resp.json();
+      const mode: AuthBackendMode = data.mode === "serverless" ? "serverless" : "server";
+      const envManaged = Boolean(data.envManaged);
+      const serverRequiresSetup = Boolean(data.requiresSetup);
+      // If the server container restarted (ephemeral storage / rotated secret), keep asking for
+      // the existing PIN stored in localVault instead of resetting to initial setup.
+      const requiresSetup = !envManaged && serverRequiresSetup && !localVault;
+      const hasBiometrics = Boolean(
+        data.hasBiometrics || (!envManaged && localVault?.credentials?.length)
+      );
+      return {
+        mode,
+        requiresSetup,
+        envManaged,
+        authenticated: Boolean(data.authenticated),
+        hasBiometrics,
+        credentials: Array.isArray(data.credentials) ? data.credentials : [],
+      };
+    }
+  } catch {
+    // Static host (Vercel without API / offline PWA) -> fall through to local PBKDF2 vault
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  return {
+    mode: "local",
+    requiresSetup: !localVault,
+    envManaged: false,
+    authenticated: false,
+    hasBiometrics: Boolean(localVault?.credentials?.length),
+    credentials: [],
+  };
+}
+
+export async function setupInstallationPin(
+  pin: string,
+  preferredMode: AuthBackendMode
+): Promise<{ token: string; expiresAt: number; mode: AuthBackendMode }> {
+  if (preferredMode !== "local") {
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-Device-Id": getInstallationId(),
+      };
+      const existingBlob = getSavedVaultBlob();
+      if (existingBlob) headers["X-Vault-Blob"] = existingBlob;
+
+      const resp = await fetch("/api/auth/setup-pin", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ pin }),
+      });
+
+      if (isJsonResponse(resp)) {
+        const data = await resp.json();
+        if (!resp.ok) {
+          throw new AuthPinError(data.error || "Erreur lors de l'enregistrement du PIN.");
+        }
+        if (data.vaultBlob) {
+          saveVaultBlob(data.vaultBlob);
+        }
+        await savePinToLocalVault(pin, []);
+        return { token: data.token, expiresAt: data.expiresAt, mode: preferredMode };
+      }
+    } catch (err) {
+      if (err instanceof AuthPinError) throw err;
+      // Non-JSON / 404 / offline -> fall through to local vault setup
+    }
+  }
+
+  await savePinToLocalVault(pin, []);
+  const session = makeLocalSessionToken();
+  return { ...session, mode: "local" };
+}
+
+export async function verifyInstallationPin(
+  pin: string,
+  mode: AuthBackendMode
+): Promise<{ token: string; expiresAt: number; mode: AuthBackendMode }> {
+  if (mode !== "local") {
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-Device-Id": getInstallationId(),
+      };
+      const vaultBlob = getSavedVaultBlob();
+      if (vaultBlob) headers["X-Vault-Blob"] = vaultBlob;
+
+      const resp = await fetch("/api/auth/verify-pin", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ pin, vaultBlob }),
+      });
+
+      if (isJsonResponse(resp)) {
+        const data = await resp.json();
+        if (resp.ok) {
+          if (!data.envManaged && !readLocalVault()) {
+            await savePinToLocalVault(pin);
+          }
+          return { token: data.token, expiresAt: data.expiresAt, mode };
+        }
+
+        // Server container restarted and lost ephemeral store: verify strictly against localVault first,
+        // then re-sync the verified PIN to the restarted server.
+        const localVault = readLocalVault();
+        if (
+          resp.status === 400 &&
+          /Aucun code PIN/i.test(String(data.error || "")) &&
+          localVault
+        ) {
+          await verifyPinAgainstLocalVault(pin);
+          try {
+            const resyncResp = await fetch("/api/auth/setup-pin", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Device-Id": getInstallationId(),
+              },
+              body: JSON.stringify({ pin }),
+            });
+            if (resyncResp.ok && isJsonResponse(resyncResp)) {
+              const resyncData = await resyncResp.json();
+              if (resyncData.vaultBlob) {
+                saveVaultBlob(resyncData.vaultBlob);
+              }
+              return { token: resyncData.token, expiresAt: resyncData.expiresAt, mode };
+            }
+          } catch {
+            // Network dropped during re-sync -> fall back to local verified session
+          }
+          const localSession = makeLocalSessionToken();
+          return { ...localSession, mode: "local" };
+        }
+
+        throw new AuthPinError(
+          data.error || "Code PIN incorrect.",
+          typeof data.retryAfterSec === "number" ? data.retryAfterSec : undefined
+        );
+      }
+    } catch (err) {
+      if (err instanceof AuthPinError) throw err;
+      // Network offline or static host -> check local vault if present
+    }
+  }
+
+  await verifyPinAgainstLocalVault(pin);
   const session = makeLocalSessionToken();
   return { ...session, mode: "local" };
 }
@@ -370,48 +442,15 @@ export async function changeInstallationPin(
     if (data.vaultBlob) {
       saveVaultBlob(data.vaultBlob);
     }
+    await savePinToLocalVault(newPin);
     return {
       token: typeof data.token === "string" ? data.token : undefined,
       expiresAt: typeof data.expiresAt === "number" ? data.expiresAt : undefined,
     };
   }
 
-  const vault = readLocalVault();
-  if (!vault) {
-    throw new Error("Coffre local introuvable.");
-  }
-  const now = Date.now();
-  if (vault.lockedUntil > now) {
-    const retryAfterSec = Math.ceil((vault.lockedUntil - now) / 1000);
-    throw new Error(`Trop de tentatives échouées. Réessayez dans ${retryAfterSec} secondes.`);
-  }
-  const check = await hashPinPbkdf2(currentPin, vault.pinSalt);
-  if (!constantTimeEqualHex(check.hash, vault.pinHash)) {
-    const nextFailures = vault.failures + 1;
-    if (nextFailures >= MAX_FAILURES) {
-      writeLocalVault({
-        ...vault,
-        failures: 0,
-        lockedUntil: now + LOCKOUT_MS,
-      });
-      throw new Error("Code PIN actuel incorrect. Accès temporairement verrouillé pendant 60s.");
-    }
-    writeLocalVault({
-      ...vault,
-      failures: nextFailures,
-      lockedUntil: 0,
-    });
-    throw new Error(`Code PIN actuel incorrect (${MAX_FAILURES - nextFailures} essai(s) restant(s)).`);
-  }
-  const updated = await hashPinPbkdf2(newPin);
-  writeLocalVault({
-    ...vault,
-    pinSalt: updated.salt,
-    pinHash: updated.hash,
-    failures: 0,
-    lockedUntil: 0,
-    updatedAt: new Date().toISOString(),
-  });
+  const vault = await verifyPinAgainstLocalVault(currentPin);
+  await savePinToLocalVault(newPin, vault.credentials);
   return makeLocalSessionToken();
 }
 

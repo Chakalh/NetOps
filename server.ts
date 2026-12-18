@@ -898,7 +898,11 @@ async function startServer() {
 
     clearDualAuthFailures(clientIp, deviceId);
     const session = signSessionToken(deviceId, record.tokenVersion);
-    res.json({ token: session.token, expiresAt: session.expiresAt });
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      envManaged: Boolean(getEnvPin()),
+    });
   });
 
   app.post("/api/auth/change-pin", requireAuth, (req, res) => {

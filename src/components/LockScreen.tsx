@@ -241,7 +241,7 @@ export function LockScreen({
     setSubmitting(true);
     try {
       const result = await authenticateWithBiometrics(authMode);
-      onUnlocked(result.token, result.expiresAt, authMode);
+      onUnlocked(result.token, result.expiresAt, result.mode);
     } catch (err) {
       setError(mapWebAuthnError(err));
     } finally {

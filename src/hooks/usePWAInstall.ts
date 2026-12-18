@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { resetStandaloneInstallationId } from "../utils/deviceId";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -45,7 +44,6 @@ export function usePWAInstall() {
     };
 
     const handleAppInstalled = () => {
-      resetStandaloneInstallationId();
       setIsInstalled(true);
       setDeferredPrompt(null);
     };
@@ -64,7 +62,6 @@ export function usePWAInstall() {
     await deferredPrompt.prompt();
     const { outcome } = await deferredPrompt.userChoice;
     if (outcome === "accepted") {
-      resetStandaloneInstallationId();
       setIsInstalled(true);
       setDeferredPrompt(null);
       return true;

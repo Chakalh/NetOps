@@ -1,3 +1,4 @@
+const UNIFIED_INSTALL_KEY = "netops_install_id_v1";
 const BROWSER_INSTALL_KEY = "netops_install_id_browser_v1";
 const STANDALONE_INSTALL_KEY = "netops_install_id_standalone_v1";
 const AUTH_METHOD_PREF_KEY = "netops_auth_method_pref";
@@ -28,6 +29,21 @@ function generateInstallationUuid(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function isValidDeviceIdFormat(candidate: string | null): candidate is string {
+  return Boolean(candidate && /^[a-zA-Z0-9_-]{16,64}$/.test(candidate));
+}
+
+function hasStoredVaultForDeviceId(deviceId: string): boolean {
+  try {
+    return Boolean(
+      localStorage.getItem(`${LOCAL_VAULT_PREFIX}${deviceId}`) ||
+        localStorage.getItem(`${SERVER_VAULT_BLOB_PREFIX}${deviceId}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
 function clearVaultDataForDeviceId(deviceId: string | null) {
   if (!deviceId) return;
   try {
@@ -41,14 +57,28 @@ function clearVaultDataForDeviceId(deviceId: string | null) {
 let inMemoryFallbackId: string | null = null;
 
 export function getInstallationId(): string {
-  const storageKey = isStandaloneMode() ? STANDALONE_INSTALL_KEY : BROWSER_INSTALL_KEY;
   try {
-    const existing = localStorage.getItem(storageKey);
-    if (existing && /^[a-zA-Z0-9_-]{16,64}$/.test(existing)) {
-      return existing;
+    const unified = localStorage.getItem(UNIFIED_INSTALL_KEY);
+    if (isValidDeviceIdFormat(unified)) {
+      return unified;
     }
+
+    const legacyKeys = isStandaloneMode()
+      ? [STANDALONE_INSTALL_KEY, BROWSER_INSTALL_KEY]
+      : [BROWSER_INSTALL_KEY, STANDALONE_INSTALL_KEY];
+    const legacyCandidates = legacyKeys
+      .map((k) => localStorage.getItem(k))
+      .filter(isValidDeviceIdFormat);
+
+    const migrated =
+      legacyCandidates.find((id) => hasStoredVaultForDeviceId(id)) || legacyCandidates[0];
+    if (migrated) {
+      localStorage.setItem(UNIFIED_INSTALL_KEY, migrated);
+      return migrated;
+    }
+
     const created = generateInstallationUuid();
-    localStorage.setItem(storageKey, created);
+    localStorage.setItem(UNIFIED_INSTALL_KEY, created);
     return created;
   } catch {
     if (!inMemoryFallbackId) {
@@ -59,32 +89,18 @@ export function getInstallationId(): string {
 }
 
 /**
- * Called automatically when the PWA is installed (appinstalled / accepted prompt)
- * so the newly installed app always starts with a fresh PIN & biometric setup.
- */
-export function resetStandaloneInstallationId(): void {
-  try {
-    const oldStandaloneId = localStorage.getItem(STANDALONE_INSTALL_KEY);
-    clearVaultDataForDeviceId(oldStandaloneId);
-    const freshId = generateInstallationUuid();
-    localStorage.setItem(STANDALONE_INSTALL_KEY, freshId);
-    localStorage.setItem(AUTH_METHOD_PREF_KEY, "pin");
-  } catch {
-    inMemoryFallbackId = generateInstallationUuid();
-  }
-}
-
-/**
  * Resets the active installation's unlock configuration (PIN, biometrics, preferred method)
  * and issues a fresh installation identifier.
  */
 export function resetCurrentInstallationId(): void {
-  const storageKey = isStandaloneMode() ? STANDALONE_INSTALL_KEY : BROWSER_INSTALL_KEY;
   try {
-    const oldId = localStorage.getItem(storageKey);
-    clearVaultDataForDeviceId(oldId);
+    for (const key of [UNIFIED_INSTALL_KEY, BROWSER_INSTALL_KEY, STANDALONE_INSTALL_KEY]) {
+      const oldId = localStorage.getItem(key);
+      clearVaultDataForDeviceId(oldId);
+      localStorage.removeItem(key);
+    }
     const freshId = generateInstallationUuid();
-    localStorage.setItem(storageKey, freshId);
+    localStorage.setItem(UNIFIED_INSTALL_KEY, freshId);
     localStorage.setItem(AUTH_METHOD_PREF_KEY, "pin");
   } catch {
     inMemoryFallbackId = generateInstallationUuid();
